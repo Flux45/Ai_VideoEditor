@@ -1,0 +1,140 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #070709;
+    color: #f4f4f5;
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom sleek darkroom scrollbars for tablet & desktop */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0b0b0e;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
+
+/* Tactile large range sliders for tablet scrubbing */
+input[type="range"].cinema-scrubber {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].cinema-scrubber::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: #27272a;
+}
+
+input[type="range"].cinema-scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  background: #f59e0b;
+  border: 3px solid #09090b;
+  margin-top: -9px;
+  box-shadow: 0 2px 10px rgba(245, 158, 11, 0.45);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].cinema-scrubber::-webkit-slider-thumb:active {
+  transform: scale(1.18);
+}
+
+input[type="range"].cinema-scrubber::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: #27272a;
+}
+
+input[type="range"].cinema-scrubber::-moz-range-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  background: #f59e0b;
+  border: 3px solid #09090b;
+  box-shadow: 0 2px 10px rgba(245, 158, 11, 0.45);
+}
+
+@keyframes kenBurnsZoomIn {
+  from {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  to {
+    transform: scale(1.1) translate3d(-1.5%, -1%, 0);
+  }
+}
+
+@keyframes kenBurnsPanRight {
+  from {
+    transform: scale(1.08) translate3d(-2.5%, 0, 0);
+  }
+  to {
+    transform: scale(1.08) translate3d(2.5%, 0, 0);
+  }
+}
+
+@keyframes kenBurnsZoomOut {
+  from {
+    transform: scale(1.12) translate3d(1%, -1%, 0);
+  }
+  to {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+.kb-zoom-in {
+  animation: kenBurnsZoomIn 7s ease-out forwards;
+}
+
+.kb-pan-right {
+  animation: kenBurnsPanRight 7s ease-in-out forwards;
+}
+
+.kb-zoom-out {
+  animation: kenBurnsZoomOut 7s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kb-zoom-in,
+  .kb-pan-right,
+  .kb-zoom-out {
+    animation: none;
+  }
+}

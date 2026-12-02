@@ -1,0 +1,84 @@
+{
+  "entities": {
+    "MediaCacheEntry": {
+      "title": "MediaCacheEntry",
+      "description": "Cloud-synced AI wedding cinematography analysis and preview thumbnail keyed by portable file name and byte size so analyzed clips sync across tablet and laptop.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the filmmaker who owns this cache entry.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "portableKey": {
+          "type": "string",
+          "description": "Portable filename::sizeBytes key independent of external drive mount path.",
+          "minLength": 3,
+          "maxLength": 300
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original wedding clip or photo filename.",
+          "minLength": 1,
+          "maxLength": 260
+        },
+        "sizeBytes": {
+          "type": "number",
+          "description": "Exact byte size of the media file."
+        },
+        "duration": {
+          "type": "number",
+          "description": "Media duration in seconds."
+        },
+        "width": {
+          "type": "number",
+          "description": "Pixel width of the source clip or photo."
+        },
+        "height": {
+          "type": "number",
+          "description": "Pixel height of the source clip or photo."
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "description": "Compact 320px JPEG preview data URL.",
+          "maxLength": 150000
+        },
+        "aiMetadata": {
+          "type": "object",
+          "description": "Structured Gemini AI wedding cinematography analysis."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "portableKey",
+        "fileName",
+        "sizeBytes",
+        "duration",
+        "width",
+        "height",
+        "thumbnailUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/mediaCache/{cacheDocId}": {
+      "schema": {
+        "$ref": "#/entities/MediaCacheEntry"
+      },
+      "description": "Per-user cloud-synced wedding media cache entries accessible across tablet and laptop when signed into the same Google account."
+    }
+  }
+}

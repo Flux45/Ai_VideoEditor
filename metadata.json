@@ -1,0 +1,6 @@
+{
+  "name": "Lumina Cinema Studio",
+  "description": "Tablet-first AI wedding cinematography and video editor with external drive folder access, deep multimodal emotion and wedding moment analysis, and prompt-driven highlight reel timeline assembly.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

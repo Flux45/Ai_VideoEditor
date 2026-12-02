@@ -1,0 +1,146 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny everything not explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidAIMetadataMap(meta) {
+      return meta is map
+        && meta.keys().hasAll([
+          'momentCategory',
+          'momentLabel',
+          'emotionTone',
+          'emotionIntensity',
+          'shotScale',
+          'cameraMovement',
+          'lightingMood',
+          'recommendedIn',
+          'recommendedOut',
+          'keyVisualCue',
+          'cinematographerNote'
+        ])
+        && meta.keys().hasOnly([
+          'momentCategory',
+          'momentLabel',
+          'emotionTone',
+          'emotionIntensity',
+          'shotScale',
+          'cameraMovement',
+          'lightingMood',
+          'recommendedIn',
+          'recommendedOut',
+          'keyVisualCue',
+          'cinematographerNote'
+        ])
+        && meta.momentCategory is string && meta.momentCategory.size() <= 80
+        && meta.momentLabel is string && meta.momentLabel.size() <= 140
+        && meta.emotionTone is string && meta.emotionTone.size() <= 80
+        && meta.emotionIntensity is number && meta.emotionIntensity >= 1 && meta.emotionIntensity <= 100
+        && meta.shotScale is string && meta.shotScale.size() <= 80
+        && meta.cameraMovement is string && meta.cameraMovement.size() <= 80
+        && meta.lightingMood is string && meta.lightingMood.size() <= 100
+        && meta.recommendedIn is number && meta.recommendedIn >= 0
+        && meta.recommendedOut is number && meta.recommendedOut >= meta.recommendedIn
+        && meta.keyVisualCue is string && meta.keyVisualCue.size() <= 500
+        && meta.cinematographerNote is string && meta.cinematographerNote.size() <= 600;
+    }
+
+    function isValidMediaCacheEntry(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'portableKey',
+          'fileName',
+          'sizeBytes',
+          'duration',
+          'width',
+          'height',
+          'thumbnailUrl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'portableKey',
+          'fileName',
+          'sizeBytes',
+          'duration',
+          'width',
+          'height',
+          'thumbnailUrl',
+          'aiMetadata',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == userId
+        && data.portableKey is string && data.portableKey.size() >= 3 && data.portableKey.size() <= 300
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 260
+        && data.sizeBytes is number && data.sizeBytes >= 0
+        && data.duration is number && data.duration >= 0
+        && data.width is number && data.width >= 0
+        && data.height is number && data.height >= 0
+        && data.thumbnailUrl is string && data.thumbnailUrl.size() <= 150000
+        && (!('aiMetadata' in data) || isValidAIMetadataMap(data.aiMetadata))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/mediaCache/{cacheDocId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(cacheDocId);
+
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(cacheDocId)
+        && isValidMediaCacheEntry(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(cacheDocId)
+        && isValidMediaCacheEntry(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'portableKey',
+          'fileName',
+          'sizeBytes',
+          'duration',
+          'width',
+          'height',
+          'thumbnailUrl',
+          'aiMetadata',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(cacheDocId);
+    }
+  }
+}
