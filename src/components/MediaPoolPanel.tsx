@@ -68,6 +68,7 @@ interface MediaPoolPanelProps {
   onSyncCloudNow: () => void;
   onExportSidecarCache: () => void;
   onImportSidecarCache: () => void;
+  isCloudQuotaReached?: boolean;
 }
 
 const MOMENT_FILTERS: Array<'All' | WeddingMomentCategory> = [
@@ -308,6 +309,7 @@ export const MediaPoolPanel: React.FC<MediaPoolPanelProps> = ({
   onSyncCloudNow,
   onExportSidecarCache,
   onImportSidecarCache,
+  isCloudQuotaReached = false,
 }) => {
   const [typeFilter, setTypeFilter] = useState<'all' | 'video' | 'photo'>('all');
   const [momentFilter, setMomentFilter] = useState<'All' | WeddingMomentCategory>('All');
@@ -475,11 +477,19 @@ export const MediaPoolPanel: React.FC<MediaPoolPanelProps> = ({
                   {cloudCachedCount} Cloud Entries
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>
-                  {cloudCachedCount > 0
-                    ? 'Synced across tablet & laptop (mount SSD for full 4K playback)'
-                    : 'Sign in with this same Google account on your tablet to upload its analyzed cache, or Load Cache File.'}
-                </span>
+                {isCloudQuotaReached ? (
+                  <span className="text-amber-300">
+                    Daily free cloud write quota reached (resets tomorrow) · Use{' '}
+                    <strong className="text-zinc-100">Save Cache File</strong> /{' '}
+                    <strong className="text-zinc-100">Load Cache File</strong> for instant offline transfer
+                  </span>
+                ) : (
+                  <span>
+                    {cloudCachedCount > 0
+                      ? 'Synced across tablet & laptop (mount SSD for full 4K playback)'
+                      : 'Sign in with this same Google account on your tablet to upload its analyzed cache, or Load Cache File.'}
+                  </span>
+                )}
               </div>
             ) : (
               <span>
@@ -497,11 +507,22 @@ export const MediaPoolPanel: React.FC<MediaPoolPanelProps> = ({
               <button
                 type="button"
                 onClick={onSyncCloudNow}
-                disabled={isCloudSyncing}
+                disabled={isCloudSyncing || isCloudQuotaReached}
+                title={
+                  isCloudQuotaReached
+                    ? 'Daily free cloud write quota reached (resets tomorrow). Use Save Cache File / Load Cache File.'
+                    : 'Sync analyzed clips with cloud'
+                }
                 className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-100 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
               >
                 <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${isCloudSyncing ? 'animate-spin' : ''}`} />
-                <span>{isCloudSyncing ? 'Syncing...' : 'Sync Now'}</span>
+                <span>
+                  {isCloudQuotaReached
+                    ? 'Cloud Quota Reached'
+                    : isCloudSyncing
+                    ? 'Syncing...'
+                    : 'Sync Now'}
+                </span>
               </button>
               <button
                 type="button"

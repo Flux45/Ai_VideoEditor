@@ -9,19 +9,34 @@ import {
   Subtitles,
   Film,
   Loader2,
+  Music,
+  Waves,
+  Wand2,
+  Gauge,
 } from 'lucide-react';
 import {
+  AmbientVenueMood,
   AspectRatio,
   LutPreset,
   MediaAsset,
+  SoundtrackMood,
   TimelineClip,
 } from '../types/cinema';
 import {
+  SPEED_RAMP_LABELS,
+  TRANSITION_LABELS,
+  computeSpeedRampRate,
+  computeSpeedRampSourceOffset,
   formatSMPTE,
   formatShortDuration,
   getLutCssFilter,
   getLutLabel,
 } from '../utils/mediaProcessor';
+import {
+  cinematicAudioEngine,
+  getAmbientVenueShortLabel,
+  getSoundtrackLabel,
+} from '../utils/cinematicAudio';
 
 interface DualMonitorWorkspaceProps {
   sourceAsset: MediaAsset | null;
@@ -48,6 +63,17 @@ interface DualMonitorWorkspaceProps {
   onChangeLut: (lut: LutPreset) => void;
   showCaptions: boolean;
   onToggleCaptions: () => void;
+  soundtrackMood: SoundtrackMood;
+  soundtrackVolume: number;
+  isScoreMuted: boolean;
+  customAudioUrl: string | null;
+  customAudioName: string | null;
+  ambientVenueMood: AmbientVenueMood;
+  ambientVolume: number;
+  isAmbientMuted: boolean;
+  customAmbientUrl: string | null;
+  customAmbientName: string | null;
+  onGenerateAiShot?: (clipId: string) => void;
 }
 
 const ASPECT_RATIOS: AspectRatio[] = ['16:9', '2.39:1', '9:16'];
@@ -78,13 +104,26 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
   onChangeLut,
   showCaptions,
   onToggleCaptions,
+  soundtrackMood,
+  soundtrackVolume,
+  isScoreMuted,
+  customAudioUrl,
+  customAudioName,
+  ambientVenueMood,
+  ambientVolume,
+  isAmbientMuted,
+  customAmbientUrl,
+  customAmbientName,
+  onGenerateAiShot,
 }) => {
   const sourceVideoRef = useRef<HTMLVideoElement | null>(null);
   const programVideoRef = useRef<HTMLVideoElement | null>(null);
+  const lastSyncedClipIdRef = useRef<string | null>(null);
   const [sourcePlaying, setSourcePlaying] = useState(false);
   const [sourceCurrentTime, setSourceCurrentTime] = useState(0);
   const [sourceImgError, setSourceImgError] = useState(false);
   const [programImgError, setProgramImgError] = useState(false);
+  const [isVideoReady, setIsVideoReady] = useState(false);
 
   const effectiveSourceDuration = Math.max(sourceAsset?.duration || 5, 1.5);
   const trimIn = sourceAsset?.aiMetadata?.recommendedIn ?? 0;
@@ -104,21 +143,118 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
   }, [sourceAsset?.id]);
 
   const activeClip = timelineClips[activeClipIndex] || null;
+  const prevClip = activeClipIndex > 0 ? timelineClips[activeClipIndex - 1] || null : null;
   const activeProgramAsset = activeClip ? assetMap.get(activeClip.assetId) || null : null;
+  const prevProgramAsset = prevClip ? assetMap.get(prevClip.assetId) || null : null;
+
+  const clipProgress =
+    activeClip && activeClip.duration > 0
+      ? Math.max(0, Math.min(1, activeClipLocalTime / activeClip.duration))
+      : 0;
+  const livePlaybackRate = activeClip
+    ? computeSpeedRampRate(activeClip.speedRamp, activeClip.playbackSpeed || 1.0, clipProgress)
+    : 1.0;
 
   useEffect(() => {
     setProgramImgError(false);
   }, [activeProgramAsset?.id, programPlaybackUrl]);
 
-  // Synchronize Program Monitor <video> element with timeline playhead
+  // Synchronize custom uploaded audio URLs with Dual-Bus Web Audio engine
+  useEffect(() => {
+    cinematicAudioEngine.setCustomAudioUrl(customAudioUrl);
+  }, [customAudioUrl]);
+
+  useEffect(() => {
+    cinematicAudioEngine.setCustomAmbientUrl(customAmbientUrl);
+  }, [customAmbientUrl]);
+
+  // Synchronize Track A1 & Track A2 master volumes and mute flags
+  useEffect(() => {
+    cinematicAudioEngine.setVolume(soundtrackVolume);
+    cinematicAudioEngine.setScoreMuted(isScoreMuted);
+  }, [soundtrackVolume, isScoreMuted]);
+
+  useEffect(() => {
+    cinematicAudioEngine.setAmbientVolume(ambientVolume);
+    cinematicAudioEngine.setAmbientMuted(isAmbientMuted);
+  }, [ambientVolume, isAmbientMuted]);
+
+  // Dynamically swell Track A1 background music & Track A2 ambient venue soundscape per storyboard beat
+  useEffect(() => {
+    cinematicAudioEngine.setBeatIntensity(activeClip?.audioIntensity ?? 0.75);
+    const beatAmbMood = activeClip?.ambientMood || ambientVenueMood;
+    const beatAmbIntensity = activeClip?.ambientIntensity ?? 0.65;
+    cinematicAudioEngine.updateAmbientLayer(beatAmbMood, beatAmbIntensity);
+  }, [
+    activeClip?.id,
+    activeClip?.audioIntensity,
+    activeClip?.ambientMood,
+    activeClip?.ambientIntensity,
+    ambientVenueMood,
+  ]);
+
+  // Start / Stop synchronized Dual-Bus audio (A1 Score + A2 Venue) with Program Monitor playback
+  useEffect(() => {
+    const effectiveAmbMood = activeClip?.ambientMood || ambientVenueMood;
+    if (isPlaying && timelineClips.length > 0 && (soundtrackMood !== 'none' || effectiveAmbMood !== 'none')) {
+      cinematicAudioEngine.start(soundtrackMood, programTime, effectiveAmbMood);
+    } else {
+      cinematicAudioEngine.stop();
+    }
+    return () => {
+      if (!isPlaying) {
+        cinematicAudioEngine.stop();
+      }
+    };
+  }, [isPlaying, soundtrackMood, ambientVenueMood, timelineClips.length]);
+
+  useEffect(() => {
+    return () => {
+      cinematicAudioEngine.stop();
+    };
+  }, []);
+
+  // Synchronize Program Monitor <video> element with timeline playhead, dynamic speedRamp curve, and Track A2 Camera Nat Audio
   useEffect(() => {
     const vid = programVideoRef.current;
     if (!vid || !activeClip || activeProgramAsset?.type !== 'video' || !programPlaybackUrl) return;
-    const maxVidDur = activeProgramAsset.duration > 0 ? activeProgramAsset.duration : vid.duration || 30;
-    const targetSec = activeClip.inPoint + activeClipLocalTime;
-    if (Math.abs(vid.currentTime - targetSec) > 0.35) {
-      vid.currentTime = Math.min(maxVidDur, Math.max(0, targetSec));
+
+    const rate = computeSpeedRampRate(
+      activeClip.speedRamp,
+      activeClip.playbackSpeed || 1.0,
+      clipProgress
+    );
+    if (Math.abs(vid.playbackRate - rate) > 0.03) {
+      vid.playbackRate = rate;
     }
+
+    const allowNatMic =
+      !isAmbientMuted &&
+      (activeClip.keepCameraNatAudio ?? true) &&
+      (activeClip.ambientMood || ambientVenueMood) !== 'none';
+    vid.muted = !allowNatMic;
+    vid.volume = allowNatMic
+      ? Math.max(0, Math.min(1, ambientVolume * (activeClip.ambientIntensity ?? 0.65)))
+      : 0;
+
+    const maxVidDur = activeProgramAsset.duration > 0 ? activeProgramAsset.duration : vid.duration || 30;
+    const sourceOffset = computeSpeedRampSourceOffset(
+      activeClip.speedRamp,
+      activeClip.playbackSpeed || 1.0,
+      activeClipLocalTime,
+      activeClip.duration
+    );
+    const targetSec = Math.min(maxVidDur, Math.max(0, activeClip.inPoint + sourceOffset));
+
+    const clipJustChanged = lastSyncedClipIdRef.current !== activeClip.id;
+    lastSyncedClipIdRef.current = activeClip.id;
+
+    // Seek immediately on clip switch or user scrub; allow smooth hardware playback during speed ramps
+    const driftThreshold = !isPlaying || clipJustChanged ? 0.15 : 0.75;
+    if (Math.abs(vid.currentTime - targetSec) > driftThreshold) {
+      vid.currentTime = targetSec;
+    }
+
     if (isPlaying && vid.paused) {
       vid.play().catch(() => {});
     } else if (!isPlaying && !vid.paused) {
@@ -127,7 +263,18 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
   }, [
     isPlaying,
     activeClip?.id,
+    activeClip?.inPoint,
+    activeClip?.duration,
+    activeClip?.playbackSpeed,
+    activeClip?.speedRamp,
+    activeClip?.keepCameraNatAudio,
+    activeClip?.ambientMood,
+    activeClip?.ambientIntensity,
+    ambientVenueMood,
+    ambientVolume,
+    isAmbientMuted,
     activeClipLocalTime,
+    clipProgress,
     activeProgramAsset?.id,
     activeProgramAsset?.type,
     activeProgramAsset?.duration,
@@ -175,22 +322,83 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
     return '';
   };
 
-  const getTransitionOpacity = () => {
-    if (!activeClip) return 1;
-    if (activeClip.transitionType === 'cross-dissolve' && activeClipLocalTime < 0.35) {
-      return Math.max(0.2, activeClipLocalTime / 0.35);
-    }
-    if (activeClip.transitionType === 'dip-to-black') {
-      if (activeClipLocalTime < 0.35) return Math.max(0.1, activeClipLocalTime / 0.35);
-      if (activeClip.duration - activeClipLocalTime < 0.4) {
-        return Math.max(0.05, (activeClip.duration - activeClipLocalTime) / 0.4);
+  // Real-time Transition Window Calculations (first 0.48s & last 0.48s of a clip — NEVER leaves a 2-second black gap)
+  const transType = activeClip?.transitionType || 'cross-dissolve';
+  const entryWindow = activeClip ? Math.min(0.48, activeClip.duration * 0.35) : 0.45;
+  const exitWindow = activeClip ? Math.min(0.45, activeClip.duration * 0.32) : 0.42;
+  const isEntryTransition = Boolean(
+    activeClip && activeClipIndex > 0 && activeClipLocalTime < entryWindow
+  );
+  const entryProgress = isEntryTransition
+    ? Math.max(0, Math.min(1, activeClipLocalTime / Math.max(0.05, entryWindow)))
+    : 1;
+  const tailRemaining = activeClip ? Math.max(0, activeClip.duration - activeClipLocalTime) : 99;
+  const isExitTransition = Boolean(activeClip && tailRemaining < exitWindow);
+  const exitProgress = isExitTransition
+    ? Math.max(0, Math.min(1, (exitWindow - tailRemaining) / Math.max(0.05, exitWindow)))
+    : 0;
+
+  // Compute CSS filter + transform for whip-pan and blur-wipe without dimming to black
+  const getActiveMediaStyle = (): React.CSSProperties => {
+    const filters: string[] = [];
+    if (lutFilter && lutFilter !== 'none') filters.push(lutFilter);
+
+    let transform = 'translate3d(0, 0, 0) scale(1)';
+    let opacity = 1;
+
+    if (isEntryTransition) {
+      if (transType === 'whip-pan') {
+        const ease = 1 - Math.pow(1 - entryProgress, 3);
+        const blurPx = ((1 - ease) * 12).toFixed(1);
+        const shiftPct = ((1 - ease) * 26).toFixed(1);
+        filters.push(`blur(${blurPx}px)`);
+        transform = `translate3d(${shiftPct}%, 0, 0) scale(1.04)`;
+      } else if (transType === 'blur-wipe') {
+        const blurPx = (Math.sin(entryProgress * Math.PI) * 14).toFixed(1);
+        filters.push(`blur(${blurPx}px)`);
+        opacity = Math.max(0.35, entryProgress);
+      } else if (
+        transType === 'cross-dissolve' ||
+        transType === 'light-leak-flash' ||
+        transType === 'white-haze-fade'
+      ) {
+        // Cross-dissolve over previous shot's backdrop image (never over bare black)
+        opacity = prevProgramAsset?.thumbnailUrl ? entryProgress : 1;
       }
+    } else if (isExitTransition && transType === 'whip-pan') {
+      const ease = exitProgress * exitProgress;
+      const blurPx = (ease * 12).toFixed(1);
+      const shiftPct = (-ease * 24).toFixed(1);
+      filters.push(`blur(${blurPx}px)`);
+      transform = `translate3d(${shiftPct}%, 0, 0) scale(1.04)`;
     }
-    return 1;
+
+    return {
+      filter: filters.length > 0 ? filters.join(' ') : 'none',
+      transform,
+      opacity,
+    };
   };
+
+  // Bloom intensity for light-leak-flash, white-haze-fade, blur-wipe, and dip-to-black overlays
+  const entryBloom = isEntryTransition ? Math.sin(entryProgress * Math.PI) : 0;
+  const exitBloom = isExitTransition ? Math.sin(exitProgress * (Math.PI / 2)) : 0;
+  const bloomIntensity = Math.max(entryBloom, exitBloom * 0.85);
 
   const resolvedSourceImg = sourcePlaybackUrl || sourceAsset?.thumbnailUrl || '';
   const resolvedProgramImg = programPlaybackUrl || activeProgramAsset?.thumbnailUrl || '';
+  const prevBackdropThumb = prevProgramAsset?.thumbnailUrl || activeProgramAsset?.thumbnailUrl || '';
+
+  const hasVisibleOverlay =
+    showCaptions &&
+    activeClip &&
+    activeClip.overlayStyle !== 'none' &&
+    Boolean(activeClip.captionOverlay || activeClip.overlayKicker);
+
+  const isAiPlaceholderClip =
+    Boolean(activeClip) &&
+    (activeClip?.sourceType === 'ai-generated' || activeClip?.assetId.startsWith('ai-gen-')) &&
+    !activeProgramAsset;
 
   return (
     <section
@@ -227,6 +435,7 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
               <video
                 ref={sourceVideoRef}
                 src={sourcePlaybackUrl}
+                poster={sourceAsset.thumbnailUrl || undefined}
                 preload="metadata"
                 onLoadedMetadata={(e) => {
                   const el = e.currentTarget;
@@ -405,7 +614,11 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
             </h2>
             <p className="text-xs text-zinc-400 truncate mt-0.5">
               {timelineClips.length > 0
-                ? `Shot ${activeClipIndex + 1} of ${timelineClips.length} · ${getLutLabel(lut)} · ${aspectRatio}`
+                ? `Beat ${activeClipIndex + 1}/${timelineClips.length} · ${
+                    activeClip?.chapterBeat || getLutLabel(lut)
+                  } · ${TRANSITION_LABELS[transType]} · ${
+                    SPEED_RAMP_LABELS[activeClip?.speedRamp || 'none']
+                  }`
                 : 'No shots assembled yet'}
             </p>
           </div>
@@ -414,9 +627,9 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Program Output Canvas with Aspect Framing & LUT */}
+        {/* Program Output Canvas with Aspect Framing, LUT, Speed Ramps & Wedding-Reel Transitions */}
         <div className="relative aspect-video bg-[#050507] flex items-center justify-center overflow-hidden">
-          {activeClip && activeProgramAsset ? (
+          {activeClip && (activeProgramAsset || isAiPlaceholderClip) ? (
             <div
               className={`relative overflow-hidden bg-black flex items-center justify-center transition-all duration-200 ${
                 aspectRatio === '9:16'
@@ -426,46 +639,210 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
                   : 'w-full h-full'
               }`}
             >
-              {activeProgramAsset.type === 'video' && programPlaybackUrl ? (
+              {/* Under-layer Poster / Outgoing Shot Bridge — Prevents any 2-second black screen gap during cuts or video seeks */}
+              {prevBackdropThumb && !isAiPlaceholderClip && (
+                <img
+                  src={
+                    isEntryTransition && prevProgramAsset?.thumbnailUrl
+                      ? prevProgramAsset.thumbnailUrl
+                      : activeProgramAsset?.thumbnailUrl || prevBackdropThumb
+                  }
+                  alt=""
+                  aria-hidden="true"
+                  referrerPolicy="no-referrer"
+                  style={{ filter: lutFilter }}
+                  className="pointer-events-none absolute inset-0 w-full h-full object-cover"
+                />
+              )}
+
+              {isAiPlaceholderClip ? (
+                <div className="relative z-10 w-full h-full flex flex-col items-center justify-center p-6 text-center bg-gradient-to-br from-[#191324] via-[#111018] to-[#08080c]">
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs font-medium mb-3">
+                    <Wand2 className="w-3.5 h-3.5" />
+                    <span>AI Director Text-to-Video Shot · {activeClip.cameraMotion || 'Slow 85mm push-in'}</span>
+                  </div>
+                  <p className="font-serif italic text-base sm:text-lg text-zinc-100 max-w-lg line-clamp-3 mb-4">
+                    “{activeClip.generationPrompt || activeClip.directorRationale}”
+                  </p>
+                  {onGenerateAiShot && (
+                    <button
+                      type="button"
+                      disabled={activeClip.generationStatus === 'generating'}
+                      onClick={() => onGenerateAiShot(activeClip.id)}
+                      className="inline-flex items-center gap-2 min-h-[42px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 text-xs font-semibold transition-colors"
+                    >
+                      {activeClip.generationStatus === 'generating' ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Synthesizing AI B-Roll Shot (Free Gemini 4 Flash)...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-4 h-4" />
+                          <span>Generate Video Shot Now</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                  {activeClip.generationError && (
+                    <p className="text-xs text-rose-300 mt-2 max-w-md">{activeClip.generationError}</p>
+                  )}
+                </div>
+              ) : activeProgramAsset?.type === 'video' && programPlaybackUrl ? (
                 <video
-                  key={activeClip.id}
                   ref={programVideoRef}
                   src={programPlaybackUrl}
+                  poster={activeProgramAsset.thumbnailUrl || undefined}
                   playsInline
                   preload="auto"
                   muted={false}
+                  onLoadStart={() => setIsVideoReady(false)}
+                  onLoadedData={() => setIsVideoReady(true)}
+                  onCanPlay={() => setIsVideoReady(true)}
                   style={{
-                    filter: lutFilter,
-                    opacity: getTransitionOpacity(),
+                    ...getActiveMediaStyle(),
+                    opacity: isVideoReady ? getActiveMediaStyle().opacity : 0.01,
                   }}
-                  className="w-full h-full object-cover transition-opacity duration-150"
+                  className="relative z-10 w-full h-full object-cover transition-transform duration-150"
                 />
               ) : resolvedProgramImg && !programImgError ? (
                 <img
                   key={activeClip.id}
                   src={resolvedProgramImg}
-                  alt={activeProgramAsset.aiMetadata?.momentLabel || activeProgramAsset.name}
+                  alt={activeProgramAsset?.aiMetadata?.momentLabel || activeProgramAsset?.name || 'Shot'}
                   referrerPolicy="no-referrer"
                   onError={() => setProgramImgError(true)}
-                  style={{
-                    filter: lutFilter,
-                    opacity: getTransitionOpacity(),
-                  }}
-                  className={`w-full h-full object-cover transition-opacity duration-150 ${getKenBurnsClass()}`}
+                  style={getActiveMediaStyle()}
+                  className={`relative z-10 w-full h-full object-cover ${getKenBurnsClass()}`}
                 />
               ) : (
-                <div className="flex flex-col items-center justify-center gap-2 text-zinc-500 p-6">
+                <div className="relative z-10 flex flex-col items-center justify-center gap-2 text-zinc-500 p-6">
                   <Loader2 className="w-6 h-6 animate-spin text-amber-400" />
-                  <span className="text-xs text-zinc-300">{activeProgramAsset.name}</span>
+                  <span className="text-xs text-zinc-300">{activeProgramAsset?.name}</span>
                 </div>
               )}
 
-              {/* Optional Cinematic Title / Caption Overlay */}
-              {showCaptions && activeClip.captionOverlay && (
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-6 pt-10 pb-4 text-center">
-                  <p className="font-display text-base sm:text-lg font-medium tracking-wide text-zinc-50 drop-shadow">
-                    {activeClip.captionOverlay}
-                  </p>
+              {/* REAL-TIME WEDDING-REEL TRANSITION OVERLAYS (Light-Leak Flash, White Haze Fade, Blur Wipe, Dip to Black) */}
+              {transType === 'light-leak-flash' && bloomIntensity > 0.02 && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    opacity: Math.min(1, bloomIntensity * 0.95),
+                    mixBlendMode: 'screen',
+                    background:
+                      'radial-gradient(circle at 76% 26%, rgba(255, 244, 180, 0.98) 0%, rgba(245, 158, 11, 0.85) 38%, rgba(225, 29, 72, 0.4) 72%, rgba(0, 0, 0, 0) 100%)',
+                  }}
+                  className="pointer-events-none absolute inset-0 z-20 transition-opacity duration-75"
+                />
+              )}
+
+              {transType === 'white-haze-fade' && bloomIntensity > 0.02 && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    opacity: Math.min(1, bloomIntensity * 0.9),
+                    mixBlendMode: 'screen',
+                    background:
+                      'radial-gradient(circle at 50% 45%, rgba(255, 250, 245, 0.95) 0%, rgba(254, 205, 211, 0.68) 54%, rgba(251, 113, 133, 0.25) 100%)',
+                  }}
+                  className="pointer-events-none absolute inset-0 z-20 transition-opacity duration-75"
+                />
+              )}
+
+              {transType === 'blur-wipe' && bloomIntensity > 0.02 && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    opacity: Math.min(1, bloomIntensity * 0.85),
+                    backdropFilter: `blur(${Math.round(bloomIntensity * 16)}px)`,
+                    WebkitBackdropFilter: `blur(${Math.round(bloomIntensity * 16)}px)`,
+                    background:
+                      'linear-gradient(110deg, rgba(255,255,255,0.04) 0%, rgba(253,230,138,0.16) 50%, rgba(255,255,255,0.04) 100%)',
+                  }}
+                  className="pointer-events-none absolute inset-0 z-20"
+                />
+              )}
+
+              {transType === 'dip-to-black' && isExitTransition && (
+                <div
+                  aria-hidden="true"
+                  style={{ opacity: Math.min(1, exitProgress) }}
+                  className="pointer-events-none absolute inset-0 z-20 bg-[#050507]"
+                />
+              )}
+
+              {/* Subtle Top Storyboard Act, Live Speed Ramp Telemetry & Audio Swell HUD */}
+              <div className="pointer-events-none absolute inset-x-0 top-0 z-30 bg-gradient-to-b from-black/80 via-black/30 to-transparent px-4 pt-3 pb-6 flex items-center justify-between text-[11px] text-zinc-300">
+                <div className="flex items-center gap-2 truncate">
+                  {activeClip.chapterBeat && (
+                    <span className="font-medium text-amber-300">{activeClip.chapterBeat}</span>
+                  )}
+                  {activeClip.moodTag && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{activeClip.moodTag}</span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 font-mono tabular-nums text-amber-200">
+                    <Gauge className="w-3 h-3 text-amber-400" />
+                    <span>
+                      {livePlaybackRate.toFixed(2)}×
+                      {activeClip.speedRamp && activeClip.speedRamp !== 'none'
+                        ? ` (${SPEED_RAMP_LABELS[activeClip.speedRamp]})`
+                        : ''}
+                    </span>
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 font-mono tabular-nums text-zinc-300 shrink-0">
+                  {soundtrackMood !== 'none' && !isScoreMuted && (
+                    <span className="inline-flex items-center gap-1">
+                      <Music className="w-3 h-3 text-amber-400" />
+                      <span>A1 {Math.round((activeClip.audioIntensity ?? 0.75) * 100)}%</span>
+                    </span>
+                  )}
+                  {(activeClip.ambientMood || ambientVenueMood) !== 'none' && !isAmbientMuted && (
+                    <span className="inline-flex items-center gap-1 text-emerald-300">
+                      <Waves className="w-3 h-3 text-emerald-400" />
+                      <span>
+                        A2 {getAmbientVenueShortLabel(activeClip.ambientMood || ambientVenueMood, customAmbientName)}{' '}
+                        {Math.round((activeClip.ambientIntensity ?? 0.65) * 100)}%
+                      </span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Expressive Wedding Typography Overlays */}
+              {hasVisibleOverlay && (
+                <div
+                  className={`pointer-events-none absolute inset-x-0 z-30 px-6 transition-opacity duration-200 ${
+                    activeClip.overlayPosition === 'center' ||
+                    activeClip.overlayStyle === 'center-title-card'
+                      ? 'inset-y-0 bg-black/35 flex flex-col items-center justify-center text-center'
+                      : activeClip.overlayPosition === 'top-left'
+                      ? 'top-10 text-left'
+                      : 'bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent pt-12 pb-5 text-center'
+                  }`}
+                >
+                  {activeClip.overlayKicker && (
+                    <p className="text-[11px] font-mono tracking-[0.22em] text-amber-300/95 mb-1 drop-shadow">
+                      {activeClip.overlayKicker}
+                    </p>
+                  )}
+                  {activeClip.captionOverlay && (
+                    <p
+                      className={
+                        activeClip.overlayStyle === 'center-title-card'
+                          ? 'font-display text-xl sm:text-2xl font-semibold tracking-wide text-zinc-50 drop-shadow-md max-w-lg'
+                          : activeClip.overlayStyle === 'editorial-serif'
+                          ? 'font-serif italic text-base sm:text-xl text-zinc-50 tracking-wide drop-shadow max-w-xl mx-auto'
+                          : 'font-display text-sm sm:text-base font-medium tracking-wide text-zinc-100 drop-shadow'
+                      }
+                    >
+                      {activeClip.captionOverlay}
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -473,7 +850,7 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
             <div className="flex flex-col items-center justify-center gap-2 text-zinc-500 p-6 text-center">
               <Film className="w-9 h-9 text-zinc-700" />
               <p className="text-sm text-zinc-400">
-                Use the AI Director prompt below to auto-assemble a highlight reel.
+                Use the AI Director prompt below to direct a multi-act wedding storyboard.
               </p>
             </div>
           )}
@@ -500,7 +877,7 @@ export const DualMonitorWorkspace: React.FC<DualMonitorWorkspaceProps> = ({
                 className="inline-flex items-center justify-center gap-2 min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-zinc-950 text-sm font-semibold whitespace-nowrap shrink-0 transition-colors"
               >
                 {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-                <span>{isPlaying ? 'Pause Reel' : 'Play Highlight'}</span>
+                <span>{isPlaying ? 'Pause Reel & Score' : 'Play With Score'}</span>
               </button>
 
               <button

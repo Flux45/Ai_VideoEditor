@@ -9,10 +9,12 @@ import {
   Copy,
 } from 'lucide-react';
 import {
+  AmbientVenueMood,
   AspectRatio,
   AssembledReel,
   LutPreset,
   MediaAsset,
+  SoundtrackMood,
   TimelineClip,
 } from '../types/cinema';
 import {
@@ -24,6 +26,11 @@ import {
   renderHighlightReelToWebM,
   triggerTextDownload,
 } from '../utils/mediaProcessor';
+import {
+  getAmbientVenueLabel,
+  getAmbientVenueShortLabel,
+  getSoundtrackMoodLabel,
+} from '../utils/cinematicAudio';
 
 interface ExportDeliveryPanelProps {
   assembledReel: AssembledReel | null;
@@ -31,6 +38,14 @@ interface ExportDeliveryPanelProps {
   assetMap: Map<string, MediaAsset>;
   aspectRatio: AspectRatio;
   lut: LutPreset;
+  soundtrackMood: SoundtrackMood;
+  soundtrackVolume: number;
+  customAudioUrl: string | null;
+  customAudioName: string | null;
+  ambientVenueMood: AmbientVenueMood;
+  ambientVolume: number;
+  customAmbientUrl: string | null;
+  customAmbientName: string | null;
 }
 
 export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
@@ -39,6 +54,14 @@ export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
   assetMap,
   aspectRatio,
   lut,
+  soundtrackMood,
+  soundtrackVolume,
+  customAudioUrl,
+  customAudioName,
+  ambientVenueMood,
+  ambientVolume,
+  customAmbientUrl,
+  customAmbientName,
 }) => {
   const [isRendering, setIsRendering] = useState(false);
   const [renderPct, setRenderPct] = useState(0);
@@ -49,6 +72,11 @@ export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
   const reelTitle = assembledReel?.reelTitle || 'Lumina_Wedding_Highlight';
   const safeFileSlug = reelTitle.replace(/[^a-z0-9_-]+/gi, '_').slice(0, 48);
   const totalDuration = clips.reduce((acc, c) => acc + c.duration, 0);
+  const scoreLabel =
+    soundtrackMood === 'custom-upload' && customAudioName
+      ? customAudioName
+      : getSoundtrackMoodLabel(soundtrackMood);
+  const ambientLabel = getAmbientVenueLabel(ambientVenueMood, customAmbientName);
 
   const handleExportFCPXML = () => {
     const xml = generateFCPXML(reelTitle, clips, assetMap);
@@ -63,14 +91,22 @@ export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
   const handleCopyShotSheet = async () => {
     let cursor = 0;
     const lines = [
-      `LUMINA CINEMA STUDIO — WEDDING SHOT SHEET`,
+      `LUMINA CINEMA STUDIO — WEDDING STORYBOARD & SHOT SHEET`,
       `Title: ${reelTitle}`,
-      `Format: ${aspectRatio} · Grade: ${getLutLabel(lut)} · Total: ${formatSMPTE(totalDuration)}`,
+      `Format: ${aspectRatio} · Grade: ${getLutLabel(lut)} · A1 Score: ${scoreLabel} · A2 Venue: ${ambientLabel} · Total: ${formatSMPTE(totalDuration)}`,
       assembledReel?.musicMoodSuggestion ? `Music Direction: ${assembledReel.musicMoodSuggestion}` : '',
       '',
       ...clips.map((clip, idx) => {
         const asset = assetMap.get(clip.assetId);
-        const line = `${String(idx + 1).padStart(2, '0')}. [${formatSMPTE(cursor)} -> ${formatSMPTE(cursor + clip.duration)}] ${asset?.name || clip.assetId} (${formatShortDuration(clip.duration)} · ${clip.transitionType})\n    Moment: ${asset?.aiMetadata?.momentLabel || 'Unclassified'}\n    Director Note: ${clip.directorRationale}`;
+        const speedStr = clip.playbackSpeed && clip.playbackSpeed !== 1 ? ` · ${clip.playbackSpeed}x Slow-Mo` : '';
+        const actStr = clip.chapterBeat ? `${clip.chapterBeat} (${clip.moodTag || 'Cinematic'})` : 'Story Beat';
+        const ambStr = getAmbientVenueShortLabel(clip.ambientMood || ambientVenueMood, customAmbientName);
+        const audioMixStr = `\n    Audio Mix: A1 Score ${Math.round((clip.audioIntensity ?? 0.75) * 100)}% + A2 Venue (${ambStr}) ${Math.round((clip.ambientIntensity ?? 0.65) * 100)}%`;
+        const overlayStr =
+          clip.overlayKicker || clip.captionOverlay
+            ? `\n    Text Overlay: ${[clip.overlayKicker, clip.captionOverlay].filter(Boolean).join(' — ')}`
+            : '';
+        const line = `${String(idx + 1).padStart(2, '0')}. [${formatSMPTE(cursor)} -> ${formatSMPTE(cursor + clip.duration)}] ${actStr}\n    Source: ${asset?.name || clip.assetId} (${formatShortDuration(clip.duration)} · ${clip.transitionType}${speedStr})\n    Moment: ${asset?.aiMetadata?.momentLabel || 'Unclassified'}${audioMixStr}${overlayStr}\n    Director Note: ${clip.directorRationale}`;
         cursor += clip.duration;
         return line;
       }),
@@ -90,7 +126,7 @@ export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
     setIsRendering(true);
     setRenderError(null);
     setRenderPct(2);
-    setRenderStatus('Preparing tablet canvas encoder...');
+    setRenderStatus('Preparing tablet canvas & dual-track audio encoder (A1 Score + A2 Venue)...');
 
     try {
       const blob = await renderHighlightReelToWebM(
@@ -101,7 +137,13 @@ export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
         (pct, label) => {
           setRenderPct(pct);
           setRenderStatus(label);
-        }
+        },
+        soundtrackMood,
+        soundtrackVolume,
+        customAudioUrl,
+        ambientVenueMood,
+        ambientVolume,
+        customAmbientUrl
       );
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -111,7 +153,7 @@ export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
       a.click();
       document.body.removeChild(a);
       window.setTimeout(() => URL.revokeObjectURL(url), 2000);
-      setRenderStatus('Highlight video rendered and saved to Downloads.');
+      setRenderStatus('Highlight video with A1 musical score & A2 ambient venue audio saved to Downloads.');
     } catch (err) {
       setRenderError(err instanceof Error ? err.message : 'Unable to render highlight video.');
     } finally {
@@ -140,6 +182,10 @@ export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
             <span>{aspectRatio}</span>
             <span aria-hidden="true">·</span>
             <span>{getLutLabel(lut)}</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-amber-300">A1: {scoreLabel}</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-emerald-300">A2: {ambientLabel}</span>
           </div>
         </div>
       </div>
@@ -156,7 +202,7 @@ export const ExportDeliveryPanel: React.FC<ExportDeliveryPanelProps> = ({
               </h3>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Renders your cut locally on this tablet with LUT color grading, Ken Burns photo motion, and transitions into a shareable WebM video.
+              Renders your cut locally with LUT color grading, wedding typography overlays, slow-motion beats, and mixed background musical score into a shareable WebM video.
             </p>
           </div>
           <button

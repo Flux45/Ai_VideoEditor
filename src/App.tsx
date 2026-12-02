@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { User } from 'firebase/auth';
 import {
   AIMetadata,
+  AmbientVenueMood,
   AnalysisQueueState,
   AspectRatio,
   AssembledReel,
@@ -10,8 +11,12 @@ import {
   LutPreset,
   MediaAsset,
   PacingStyle,
+  SoundtrackMood,
+  StoryMoodFormat,
   TimelineClip,
   TransitionType,
+  VideoProviderAvailability,
+  VideoProviderMode,
   WorkspaceTab,
 } from './types/cinema';
 import {
@@ -23,8 +28,10 @@ import {
   extractHighDetailFramesForAI,
   extractLightweightThumbnail,
   formatBytes,
+  FreeCinemaShotBlueprint,
   isSupportedMediaFileName,
   playbackUrlPool,
+  renderFreeCinemaShotToWebM,
   scanDirectoryHandlesZeroCopy,
   scanFileListZeroCopy,
 } from './utils/mediaProcessor';
@@ -48,6 +55,7 @@ import {
   signOutUser,
   subscribeAuthState,
   subscribeCloudCache,
+  subscribeQuotaStatus,
   upsertCloudCacheEntry,
 } from './firebase';
 import { TopBar } from './components/TopBar';
@@ -59,6 +67,10 @@ import { ExportDeliveryPanel } from './components/ExportDeliveryPanel';
 import { MobileBottomNav } from './components/MobileBottomNav';
 
 const TRANSITION_ORDER: TransitionType[] = [
+  'light-leak-flash',
+  'whip-pan',
+  'white-haze-fade',
+  'blur-wipe',
   'cross-dissolve',
   'hard-cut',
   'dip-to-black',
@@ -118,14 +130,42 @@ export default function App() {
     STARTER_WEDDING_ASSETS[0]?.objectUrl || null
   );
 
-  // AI Director Prompt State
+  // AI Director Prompt, Storyboard Mood & Musical Score State
   const [directorPrompt, setDirectorPrompt] = useState<string>(
     STARTER_ASSEMBLED_REEL.promptUsed
   );
   const [pacing, setPacing] = useState<PacingStyle>('cinematic-build');
   const [targetDuration, setTargetDuration] = useState<number>(30);
+  const [storyMoodFormat, setStoryMoodFormat] = useState<StoryMoodFormat>(
+    STARTER_ASSEMBLED_REEL.storyMoodFormat || 'cinematic-love-story'
+  );
+  const [soundtrackMood, setSoundtrackMood] = useState<SoundtrackMood>(
+    STARTER_ASSEMBLED_REEL.soundtrackMood || 'acoustic-piano-strings'
+  );
+  const [soundtrackVolume, setSoundtrackVolume] = useState<number>(0.75);
+  const [isScoreMuted, setIsScoreMuted] = useState<boolean>(false);
+  const [customAudioUrl, setCustomAudioUrl] = useState<string | null>(null);
+  const [customAudioName, setCustomAudioName] = useState<string | null>(null);
+
+  // Track A2: Ambient Venue & Nat Sound Layer
+  const [ambientVenueMood, setAmbientVenueMood] = useState<AmbientVenueMood>(
+    STARTER_ASSEMBLED_REEL.ambientVenueMood || 'garden-breeze-birds'
+  );
+  const [ambientVolume, setAmbientVolume] = useState<number>(0.55);
+  const [isAmbientMuted, setIsAmbientMuted] = useState<boolean>(false);
+  const [customAmbientUrl, setCustomAmbientUrl] = useState<string | null>(null);
+  const [customAmbientName, setCustomAmbientName] = useState<string | null>(null);
+
   const [isAssembling, setIsAssembling] = useState<boolean>(false);
   const [assembleError, setAssembleError] = useState<string | null>(null);
+  const [isGeneratingAllAiShots, setIsGeneratingAllAiShots] = useState<boolean>(false);
+  const [videoProviderMode, setVideoProviderMode] = useState<VideoProviderMode>('auto');
+  const [videoProviders, setVideoProviders] = useState<VideoProviderAvailability>({
+    pexelsConfigured: false,
+    huggingfaceConfigured: false,
+    externalConfigured: false,
+    hfModel: 'Lightricks/LTX-Video',
+  });
 
   // Zero-Copy Drive Scan, Pipelined HD AI Queue & Local Tablet Cache State
   const [isScanningDrive, setIsScanningDrive] = useState<boolean>(false);
@@ -140,6 +180,7 @@ export default function App() {
   const [isAuthBusy, setIsAuthBusy] = useState<boolean>(false);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
   const [cloudCachedCount, setCloudCachedCount] = useState<number>(0);
+  const [isCloudQuotaReached, setIsCloudQuotaReached] = useState<boolean>(false);
   const [cloudFatalError, setCloudFatalError] = useState<Error | null>(null);
 
   if (cloudFatalError) {
@@ -149,6 +190,9 @@ export default function App() {
   // Refs for non-blocking background queues & latest state access
   const assetsRef = useRef<MediaAsset[]>(assets);
   assetsRef.current = assets;
+
+  const timelineClipsRef = useRef<TimelineClip[]>(timelineClips);
+  timelineClipsRef.current = timelineClips;
 
   const cloudUserRef = useRef<User | null>(cloudUser);
   cloudUserRef.current = cloudUser;
@@ -188,6 +232,23 @@ export default function App() {
     const t = window.setTimeout(() => setStatusNotice(null), 5500);
     return () => window.clearTimeout(t);
   }, [statusNotice]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/video-providers')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((info) => {
+        if (active && info && typeof info.pexelsConfigured === 'boolean') {
+          setVideoProviders(info as VideoProviderAvailability);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: defaults to built-in free synth
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Live-hydrate mounted assets AND surface cloud/imported cached clips even before an SSD is plugged in
   const applyCacheRecordsToMountedAssets = useCallback(
@@ -336,13 +397,17 @@ export default function App() {
         setCloudCachedCount(0);
       }
     });
+    const unsubscribeQuota = subscribeQuotaStatus((exhausted) => {
+      setIsCloudQuotaReached(exhausted);
+    });
     return () => {
       unsubscribeAuth();
+      unsubscribeQuota();
       playbackUrlPool.revokeAll();
     };
   }, [applyCacheRecordsToMountedAssets]);
 
-  // Subscribe to realtime cross-device Firestore cache & sync existing local cache on sign-in
+  // Subscribe to realtime cross-device Firestore cache on sign-in (without auto-burning write quota on every reload)
   useEffect(() => {
     if (!cloudUser || !cloudUser.emailVerified) return;
 
@@ -365,24 +430,6 @@ export default function App() {
         if (active) setCloudFatalError(fatalErr);
       }
     );
-
-    // Push any local tablet cache entries created before sign-in so laptop sees them immediately
-    (async () => {
-      try {
-        setIsCloudSyncing(true);
-        const localRecords = await getAllCachedRecords();
-        if (localRecords.length > 0) {
-          await pushLocalRecordsToCloud(cloudUser.uid, localRecords);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (msg.includes('"operationType"') && active) {
-          setCloudFatalError(err instanceof Error ? err : new Error(msg));
-        }
-      } finally {
-        if (active) setIsCloudSyncing(false);
-      }
-    })();
 
     return () => {
       active = false;
@@ -475,7 +522,7 @@ export default function App() {
     };
   }, [sourceAsset?.id]);
 
-  // Lazy LRU Program Monitor URL Resolution + Next-Clip Pre-Warm
+  // Lazy LRU Program Monitor URL Resolution + Next-Clip Pre-Warm (Synchronous Cache Hit for Zero-Delay Cuts)
   useEffect(() => {
     let cancelled = false;
     const activeAsset = activeProgramAssetId ? assetMap.get(activeProgramAssetId) || null : null;
@@ -484,14 +531,20 @@ export default function App() {
       return;
     }
 
-    playbackUrlPool
-      .acquire(activeAsset)
-      .then((url) => {
-        if (!cancelled) setProgramPlaybackUrl(url);
-      })
-      .catch(() => {});
+    const cachedOrDirect =
+      activeAsset.objectUrl || playbackUrlPool.getCached(activeAsset.id);
+    if (cachedOrDirect) {
+      setProgramPlaybackUrl(cachedOrDirect);
+    } else {
+      playbackUrlPool
+        .acquire(activeAsset)
+        .then((url) => {
+          if (!cancelled) setProgramPlaybackUrl(url);
+        })
+        .catch(() => {});
+    }
 
-    // Pre-warm the next timeline shot in the LRU pool so playback cuts smoothly
+    // Pre-warm the next timeline shot in the LRU pool so playback cuts smoothly with zero black gap
     const nextAsset = nextProgramAssetId ? assetMap.get(nextProgramAssetId) || null : null;
     if (nextAsset && !nextAsset.isStarterAsset) {
       playbackUrlPool.acquire(nextAsset).catch(() => {});
@@ -557,6 +610,7 @@ export default function App() {
 
         try {
           const decoded = await extractLightweightThumbnail(target);
+          const resolvedSize = decoded.sizeBytes || target.sizeBytes;
           setAssets((prev) =>
             prev.map((a) =>
               a.id === nextId
@@ -567,15 +621,16 @@ export default function App() {
                     duration: a.duration > 0 ? a.duration : decoded.duration,
                     width: decoded.width || a.width,
                     height: decoded.height || a.height,
+                    sizeBytes: resolvedSize,
                   }
                 : a
             )
           );
           const thumbRecord: CachedAssetRecord = {
             fingerprint: target.fingerprint,
-            portableKey: buildPortableKey(target.name, target.sizeBytes),
+            portableKey: buildPortableKey(target.name, resolvedSize),
             fileName: target.name,
-            sizeBytes: target.sizeBytes,
+            sizeBytes: resolvedSize,
             thumbnailUrl: decoded.thumbnailUrl,
             duration: decoded.duration,
             width: decoded.width,
@@ -583,9 +638,8 @@ export default function App() {
             aiMetadata: target.aiMetadata,
             updatedAt: Date.now(),
           };
-          await saveCachedRecord(thumbRecord);
-          syncRecordToCloudIfSignedIn(thumbRecord);
-          getCacheCount().then(setCachedTotalCount).catch(() => {});
+          void saveCachedRecord(thumbRecord);
+          void getCacheCount().then(setCachedTotalCount).catch(() => {});
         } catch {
           setAssets((prev) =>
             prev.map((a) => (a.id === nextId ? { ...a, thumbnailStatus: 'unsupported' } : a))
@@ -614,7 +668,7 @@ export default function App() {
     [pumpThumbnailQueue]
   );
 
-  // Hydrate newly mounted zero-copy assets with Instant IndexedDB Tablet Cache
+  // Hydrate newly mounted zero-copy assets with Instant Non-Blocking IndexedDB Tablet Cache
   const finalizeZeroCopyMount = useCallback(
     async (rawAssets: MediaAsset[], sourceLabel: string) => {
       if (rawAssets.length === 0) {
@@ -622,70 +676,88 @@ export default function App() {
         return;
       }
 
-      setScanProgress(`Checking local tablet cache for ${rawAssets.length} files...`);
-      const cachedMap = await getCachedBatch(
-        rawAssets.map((a) => ({
-          fingerprint: a.fingerprint,
-          name: a.name,
-          sizeBytes: a.sizeBytes,
-        }))
-      );
-      let hydratedCount = 0;
-
-      const hydratedAssets = rawAssets.map((asset) => {
-        const hit = cachedMap.get(asset.fingerprint);
-        if (!hit) return asset;
-        hydratedCount++;
-        return {
-          ...asset,
-          thumbnailUrl: hit.thumbnailUrl || '',
-          thumbnailStatus: hit.thumbnailUrl ? ('ready' as const) : ('idle' as const),
-          duration: hit.duration > 0 ? hit.duration : asset.duration,
-          width: hit.width || asset.width,
-          height: hit.height || asset.height,
-          aiMetadata: hit.aiMetadata,
-          analysisStatus: hit.aiMetadata ? ('analyzed' as const) : ('pending' as const),
-        };
-      });
-
-      // Stop any running queue & revoke old Blob URLs cleanly
+      // 1. Stop any running queue & revoke old Blob URLs cleanly
       aiQueueControlRef.current.stopped = true;
       aiQueueControlRef.current.activeAbort?.abort();
       thumbQueueIdsRef.current = [];
       playbackUrlPool.revokeAll();
 
-      const totalBytes = hydratedAssets.reduce((acc, a) => acc + a.sizeBytes, 0);
-      const videoCount = hydratedAssets.filter((a) => a.type === 'video').length;
-      const photoCount = hydratedAssets.filter((a) => a.type === 'photo').length;
+      const initialBytes = rawAssets.reduce((acc, a) => acc + a.sizeBytes, 0);
+      const videoCount = rawAssets.filter((a) => a.type === 'video').length;
+      const photoCount = rawAssets.filter((a) => a.type === 'photo').length;
 
-      setAssets(hydratedAssets);
+      // 2. Render the mounted drive immediately so the UI NEVER gets stuck waiting on IndexedDB!
+      setAssets(rawAssets);
       setSelectedFolder('__ALL__');
-      setSelectedAssetId(hydratedAssets[0]?.id || null);
+      setSelectedAssetId(rawAssets[0]?.id || null);
       setDriveInfo({
         sourceLabel,
         isExternalMounted: true,
-        totalFilesScanned: hydratedAssets.length,
-        totalBytes,
+        totalFilesScanned: rawAssets.length,
+        totalBytes: initialBytes,
         videoCount,
         photoCount,
-        cachedHydratedCount: hydratedCount,
+        cachedHydratedCount: 0,
         lastScannedAt: new Date().toISOString(),
       });
-
-      const cacheCountNow = await getCacheCount();
-      setCachedTotalCount(cacheCountNow);
-
-      showToast(
-        `Indexed ${hydratedAssets.length} files (${formatBytes(totalBytes)}) instantly${
-          hydratedCount > 0 ? ` — ${hydratedCount} restored from tablet cache` : ''
-        }. Pick a folder to browse or analyze.`
-      );
+      setIsScanningDrive(false);
+      setScanProgress(null);
       handleNavigate('media-pool');
+
+      // 3. Asynchronously overlay any matching local tablet cache entries in the background
+      try {
+        const cachedMap = await getCachedBatch(
+          rawAssets.map((a) => ({
+            fingerprint: a.fingerprint,
+            name: a.name,
+            sizeBytes: a.sizeBytes,
+          }))
+        );
+
+        let hydratedCount = 0;
+        if (cachedMap.size > 0) {
+          const hydratedAssets = rawAssets.map((asset) => {
+            const hit = cachedMap.get(asset.fingerprint);
+            if (!hit) return asset;
+            hydratedCount++;
+            return {
+              ...asset,
+              sizeBytes: asset.sizeBytes > 0 ? asset.sizeBytes : hit.sizeBytes || 0,
+              thumbnailUrl: hit.thumbnailUrl || '',
+              thumbnailStatus: hit.thumbnailUrl ? ('ready' as const) : ('idle' as const),
+              duration: hit.duration > 0 ? hit.duration : asset.duration,
+              width: hit.width || asset.width,
+              height: hit.height || asset.height,
+              aiMetadata: hit.aiMetadata,
+              analysisStatus: hit.aiMetadata ? ('analyzed' as const) : ('pending' as const),
+            };
+          });
+
+          const totalBytes = hydratedAssets.reduce((acc, a) => acc + a.sizeBytes, 0);
+          setAssets(hydratedAssets);
+          setDriveInfo((prev) => ({
+            ...prev,
+            totalBytes: totalBytes > 0 ? totalBytes : prev.totalBytes,
+            cachedHydratedCount: hydratedCount,
+          }));
+        }
+
+        const cacheCountNow = await getCacheCount();
+        setCachedTotalCount(cacheCountNow);
+
+        showToast(
+          `Mounted ${rawAssets.length} files from ${sourceLabel}${
+            hydratedCount > 0 ? ` — ${hydratedCount} restored instantly from cache` : ''
+          }.`
+        );
+      } catch {
+        showToast(`Mounted ${rawAssets.length} files from ${sourceLabel}.`);
+      }
     },
     [handleNavigate, showToast]
   );
 
-  // Mount 100GB-150GB+ External Drive Folder (Zero-Copy!)
+  // Mount 100GB-150GB+ External Drive Folder (Zero-IO Instant Mount!)
   const handleMountFolder = useCallback(async () => {
     const win = window as Window & {
       showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
@@ -695,17 +767,19 @@ export default function App() {
       try {
         const dirHandle = await win.showDirectoryPicker({ mode: 'read' });
         setIsScanningDrive(true);
-        setScanProgress(`Indexing folder tree inside "${dirHandle.name}"...`);
+        setScanProgress(`Mounting "${dirHandle.name}" (instant zero-IO directory walk)...`);
 
-        const scanned = await scanDirectoryHandlesZeroCopy(dirHandle, ({ scannedCount, totalBytes, currentFolder }) => {
-          setScanProgress(
-            `Zero-copy indexing ${scannedCount} files (${formatBytes(totalBytes)}) · ${currentFolder}`
-          );
-        });
+        const scanned = await scanDirectoryHandlesZeroCopy(
+          dirHandle,
+          ({ scannedCount, currentFolder, partialAssets }) => {
+            setScanProgress(`Indexed ${scannedCount} files · ${currentFolder}`);
+            if (partialAssets && partialAssets.length > 0) {
+              setAssets(partialAssets);
+            }
+          }
+        );
 
         await finalizeZeroCopyMount(scanned, `External Drive · ${dirHandle.name}`);
-        setIsScanningDrive(false);
-        setScanProgress(null);
         return;
       } catch (err) {
         setIsScanningDrive(false);
@@ -729,13 +803,16 @@ export default function App() {
     if (!fileList || fileList.length === 0) return;
 
     setIsScanningDrive(true);
-    setScanProgress(`Indexing ${fileList.length} files from folder (zero-copy)...`);
+    setScanProgress(`Mounting ${fileList.length} files from external drive...`);
     try {
       const { assets: scanned, rootFolderName } = await scanFileListZeroCopy(
         fileList,
         'External Drive Folder',
-        ({ scannedCount, totalBytes }) => {
-          setScanProgress(`Zero-copy indexing ${scannedCount} media files (${formatBytes(totalBytes)})...`);
+        ({ scannedCount, totalBytes, partialAssets }) => {
+          setScanProgress(`Indexing ${scannedCount} media files (${formatBytes(totalBytes)})...`);
+          if (partialAssets && partialAssets.length > 0) {
+            setAssets(partialAssets);
+          }
         }
       );
       await finalizeZeroCopyMount(scanned, `External Drive · ${rootFolderName}`);
@@ -756,8 +833,11 @@ export default function App() {
       const { assets: scanned } = await scanFileListZeroCopy(
         fileList,
         'Tablet File Manager',
-        ({ scannedCount, totalBytes }) => {
+        ({ scannedCount, totalBytes, partialAssets }) => {
           setScanProgress(`Indexing ${scannedCount} files (${formatBytes(totalBytes)})...`);
+          if (partialAssets && partialAssets.length > 0) {
+            setAssets(partialAssets);
+          }
         }
       );
       await finalizeZeroCopyMount(scanned, 'Tablet File Manager Selection');
@@ -1369,6 +1449,8 @@ export default function App() {
           pacing,
           targetDurationSec: targetDuration,
           aspectRatio,
+          storyMoodFormat,
+          soundtrackMood,
           assets: catalog,
         }),
       });
@@ -1382,10 +1464,20 @@ export default function App() {
       setAssembledReel(newReel);
       setTimelineClips(newReel.clips);
       setSelectedClipId(newReel.clips[0]?.id || null);
+      if (
+        newReel.soundtrackMood &&
+        soundtrackMood !== 'custom-upload' &&
+        soundtrackMood !== 'none'
+      ) {
+        setSoundtrackMood(newReel.soundtrackMood);
+      }
+      if (newReel.suggestedLut) {
+        setLut(newReel.suggestedLut);
+      }
       setProgramTime(0);
       setIsPlaying(true);
       showToast(
-        `AI Cinematographer assembled "${newReel.reelTitle}" (${newReel.clips.length} shots from ${catalog.length} analyzed clips).`
+        `AI Director assembled "${newReel.reelTitle}" (${newReel.clips.length} storyboard beats with musical score & overlays).`
       );
     } catch (err) {
       setAssembleError(
@@ -1402,9 +1494,107 @@ export default function App() {
     pacing,
     targetDuration,
     aspectRatio,
+    storyMoodFormat,
+    soundtrackMood,
     handleNavigate,
     showToast,
   ]);
+
+  const handleUploadCustomAudio = useCallback(
+    (file: File) => {
+      if (customAudioUrl) {
+        URL.revokeObjectURL(customAudioUrl);
+      }
+      const url = URL.createObjectURL(file);
+      setCustomAudioUrl(url);
+      setCustomAudioName(file.name);
+      setSoundtrackMood('custom-upload');
+      setIsScoreMuted(false);
+      showToast(`Loaded custom Track A1 score "${file.name}" for live playback & WebM export.`);
+    },
+    [customAudioUrl, showToast]
+  );
+
+  const handleUploadCustomAmbient = useCallback(
+    (file: File) => {
+      if (customAmbientUrl) {
+        URL.revokeObjectURL(customAmbientUrl);
+      }
+      const url = URL.createObjectURL(file);
+      setCustomAmbientUrl(url);
+      setCustomAmbientName(file.name);
+      setAmbientVenueMood('custom-ambient');
+      setIsAmbientMuted(false);
+      showToast(`Loaded custom Track A2 venue ambience "${file.name}" layered underneath your score.`);
+    },
+    [customAmbientUrl, showToast]
+  );
+
+  const handleAutoBalanceAudioMix = useCallback(() => {
+    setTimelineClips((prev) =>
+      prev.map((clip) => {
+        const asset = assetMap.get(clip.assetId);
+        const cat = asset?.aiMetadata?.momentCategory || 'Unclassified';
+        if (cat === 'Ceremony & Vows') {
+          return {
+            ...clip,
+            audioIntensity: 0.5, // Duck A1 score so emotional vows & sanctuary ambience breathe
+            ambientMood: 'cathedral-vows-room',
+            ambientIntensity: 0.85,
+            keepCameraNatAudio: true,
+          };
+        }
+        if (cat === 'Ring Exchange') {
+          return {
+            ...clip,
+            audioIntensity: 0.78,
+            ambientMood: 'cathedral-vows-room',
+            ambientIntensity: 0.5,
+            keepCameraNatAudio: true,
+          };
+        }
+        if (cat === 'Bridal Entry' || cat === 'First Kiss') {
+          return {
+            ...clip,
+            audioIntensity: cat === 'First Kiss' ? 1.0 : 0.72,
+            ambientMood: 'warm-crowd-applause',
+            ambientIntensity: cat === 'First Kiss' ? 0.88 : 0.62,
+            keepCameraNatAudio: true,
+          };
+        }
+        if (cat === 'Reception & First Dance') {
+          return {
+            ...clip,
+            audioIntensity: 0.8,
+            ambientMood: 'champagne-sparkler-cheer',
+            ambientIntensity: 0.76,
+            keepCameraNatAudio: true,
+          };
+        }
+        return {
+          ...clip,
+          audioIntensity: 0.55,
+          ambientMood: 'garden-breeze-birds',
+          ambientIntensity: 0.68,
+          keepCameraNatAudio: true,
+        };
+      })
+    );
+    setIsScoreMuted(false);
+    setIsAmbientMuted(false);
+    showToast(
+      'Auto-balanced Track A1 Score & Track A2 Venue Ambience: score ducked under vows and scene soundscapes paired per beat.'
+    );
+  }, [assetMap, showToast]);
+
+  const handleUpdateClipDirection = useCallback(
+    (clipId: string, patch: Partial<TimelineClip>) => {
+      setTimelineClips((prev) =>
+        prev.map((c) => (c.id === clipId ? { ...c, ...patch } : c))
+      );
+    },
+    []
+  );
 
   // Update decoded video metadata when played in Source Monitor
   const handleSourceMetadataDecoded = useCallback(
@@ -1544,6 +1734,285 @@ export default function App() {
     setIsPlaying(false);
   };
 
+  // Hybrid Text-to-Video (T2V) Shot Generator via POST /api/gemini/generate-shot
+  const handleGenerateAiShot = useCallback(
+    async (clipId: string) => {
+      const targetClip = timelineClipsRef.current.find((c) => c.id === clipId);
+      if (!targetClip || targetClip.generationStatus === 'generating') return;
+
+      const promptText =
+        targetClip.generationPrompt?.trim() ||
+        targetClip.directorRationale?.trim() ||
+        'Cinematic 4K luxury wedding B-roll shot, golden hour warm anamorphic bokeh, gentle slow motion';
+
+      setTimelineClips((prev) =>
+        prev.map((c) =>
+          c.id === clipId
+            ? {
+                ...c,
+                sourceType: 'ai-generated',
+                generationPrompt: promptText,
+                generationStatus: 'generating',
+                generationError: undefined,
+              }
+            : c
+        )
+      );
+
+      try {
+        const resp = await fetch('/api/gemini/generate-shot', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: promptText,
+            cameraMotion: targetClip.cameraMotion || 'Slow 85mm push-in',
+            negativePrompt:
+              targetClip.negativePrompt ||
+              'blurry face, extra limbs, flickering, watermark, deformed hands',
+            aspectRatio,
+            durationSec: targetClip.duration || 5,
+            providerMode: videoProviderMode,
+          }),
+        });
+
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new Error(data.error || `Video generation failed (${resp.status})`);
+        }
+
+        const shortSlug = promptText
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_|_$/g, '')
+          .slice(0, 28);
+
+        let videoBlob: Blob;
+        let mimeType: string;
+        let fileExt: string;
+        let resolvedThumbnailUrl = '';
+        let resolvedWidth = aspectRatio === '9:16' ? 720 : 1280;
+        let resolvedHeight = aspectRatio === '9:16' ? 1280 : aspectRatio === '2.39:1' ? 536 : 720;
+        let resolvedDuration = Number(data.durationSec) || targetClip.duration || 4.5;
+        let blueprintMeta: FreeCinemaShotBlueprint | null = null;
+
+        if (data.mode === 'free-cinema-blueprint' && data.blueprint) {
+          blueprintMeta = data.blueprint as FreeCinemaShotBlueprint;
+          const synthesized = await renderFreeCinemaShotToWebM(
+            blueprintMeta,
+            aspectRatio,
+            resolvedDuration
+          );
+          videoBlob = synthesized.blob;
+          mimeType = synthesized.mimeType || 'video/webm';
+          fileExt = 'webm';
+          resolvedThumbnailUrl = synthesized.thumbnailUrl;
+          resolvedWidth = synthesized.width;
+          resolvedHeight = synthesized.height;
+          resolvedDuration = synthesized.duration;
+        } else if (data.videoBase64) {
+          // External T2V provider adapter (e.g., Wan 2.2 / LTX Video) returning raw base64 video
+          const byteChars = atob(data.videoBase64);
+          const byteNumbers = new Uint8Array(byteChars.length);
+          for (let i = 0; i < byteChars.length; i++) {
+            byteNumbers[i] = byteChars.charCodeAt(i);
+          }
+          mimeType = data.mimeType || 'video/mp4';
+          fileExt = mimeType.includes('webm') ? 'webm' : 'mp4';
+          videoBlob = new Blob([byteNumbers], { type: mimeType });
+        } else {
+          throw new Error(data.error || 'Video generator returned neither a scene blueprint nor video data.');
+        }
+
+        const fileName = `ai_t2v_${shortSlug || 'shot'}_${Date.now().toString().slice(-4)}.${fileExt}`;
+        const videoFile = new File([videoBlob], fileName, {
+          type: mimeType,
+          lastModified: Date.now(),
+        });
+        const objectUrl = URL.createObjectURL(videoBlob);
+        const generatedAssetId = `ai-asset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+        const baseGeneratedAsset: MediaAsset = {
+          id: generatedAssetId,
+          fingerprint: `${fileName}::${videoBlob.size}::${Date.now()}`,
+          name: fileName,
+          folderPath: 'AI_Generated_BRoll',
+          type: 'video',
+          mimeType,
+          sizeBytes: videoBlob.size,
+          lastModified: Date.now(),
+          fileRef: videoFile,
+          objectUrl,
+          thumbnailUrl: resolvedThumbnailUrl,
+          thumbnailStatus: resolvedThumbnailUrl ? 'ready' : 'loading',
+          duration: resolvedDuration,
+          width: resolvedWidth,
+          height: resolvedHeight,
+          analysisStatus: 'analyzed',
+          isStarterAsset: true,
+          aiMetadata: {
+            momentCategory: 'Venue & Establishing',
+            momentLabel: blueprintMeta?.sceneTitle
+              ? `AI B-Roll · ${blueprintMeta.sceneTitle}`
+              : `AI T2V · ${promptText.slice(0, 42)}`,
+            emotionTone: targetClip.moodTag || 'Cinematic',
+            emotionIntensity: 92,
+            shotScale: 'Wide',
+            cameraMovement: targetClip.cameraMotion || 'Slow 85mm push-in',
+            lightingMood: 'Golden Hour Anamorphic',
+            recommendedIn: 0,
+            recommendedOut: resolvedDuration,
+            keyVisualCue: promptText,
+            cinematographerNote:
+              blueprintMeta?.cinematographerNote ||
+              [
+                `Generated via ${data.provider || 'Free AI Cinema Synth'}.`,
+                data.sourceQuery ? `Matched query: "${data.sourceQuery}".` : '',
+                data.credit ? `Credit: ${data.credit}.` : '',
+              ]
+                .filter(Boolean)
+                .join(' '),
+          },
+        };
+
+        // Decode a poster frame thumbnail if external video didn't provide one yet
+        let finalGeneratedAsset = baseGeneratedAsset;
+        if (!resolvedThumbnailUrl) {
+          try {
+            const decoded = await extractLightweightThumbnail(baseGeneratedAsset);
+            finalGeneratedAsset = {
+              ...baseGeneratedAsset,
+              thumbnailUrl: decoded.thumbnailUrl,
+              thumbnailStatus: 'ready',
+              duration: decoded.duration > 0 ? decoded.duration : baseGeneratedAsset.duration,
+              width: decoded.width || baseGeneratedAsset.width,
+              height: decoded.height || baseGeneratedAsset.height,
+            };
+          } catch {
+            finalGeneratedAsset = {
+              ...baseGeneratedAsset,
+              thumbnailStatus: 'ready',
+            };
+          }
+        }
+
+        const resolvedClipDur = Number(
+          Math.max(1.5, Math.min(finalGeneratedAsset.duration || 5, targetClip.duration || 5)).toFixed(1)
+        );
+
+        setAssets((prev) => [finalGeneratedAsset, ...prev]);
+        setDriveInfo((prev) => ({
+          ...prev,
+          totalFilesScanned: prev.totalFilesScanned + 1,
+          totalBytes: prev.totalBytes + finalGeneratedAsset.sizeBytes,
+          videoCount: prev.videoCount + 1,
+        }));
+
+        setTimelineClips((prev) =>
+          prev.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  assetId: finalGeneratedAsset.id,
+                  sourceType: 'ai-generated',
+                  inPoint: 0,
+                  outPoint: resolvedClipDur,
+                  duration: resolvedClipDur,
+                  generationStatus: 'ready',
+                  generationError: undefined,
+                }
+              : c
+          )
+        );
+
+        const providerSummary = data.provider || 'Free AI Cinema Synth';
+        const fallbackSuffix = data.fallbackNote ? ` (${data.fallbackNote})` : '';
+        showToast(
+          `Added "${finalGeneratedAsset.name}" via ${providerSummary}${fallbackSuffix} to Timeline & Media Pool.`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'AI video generation failed.';
+        setTimelineClips((prev) =>
+          prev.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  generationStatus: 'error',
+                  generationError: msg,
+                }
+              : c
+          )
+        );
+        showToast(`AI Video Generation Error: ${msg}`);
+      }
+    },
+    [aspectRatio, showToast, videoProviderMode]
+  );
+
+  const handleGenerateAllAiShots = useCallback(async () => {
+    if (isGeneratingAllAiShots) return;
+    const currentAssetsMap = new Map<string, MediaAsset>();
+    assetsRef.current.forEach((a) => currentAssetsMap.set(a.id, a));
+
+    const pendingClips = timelineClipsRef.current.filter(
+      (c) =>
+        (c.sourceType === 'ai-generated' || c.assetId.startsWith('ai-gen-')) &&
+        !currentAssetsMap.has(c.assetId)
+    );
+    if (pendingClips.length === 0) {
+      showToast('All AI-generated shots on the timeline are already rendered.');
+      return;
+    }
+
+    setIsGeneratingAllAiShots(true);
+    try {
+      for (const clip of pendingClips) {
+        await handleGenerateAiShot(clip.id);
+      }
+    } finally {
+      setIsGeneratingAllAiShots(false);
+    }
+  }, [handleGenerateAiShot, isGeneratingAllAiShots, showToast]);
+
+  const handleAddAiPlaceholderShot = useCallback(() => {
+    const nextIdx = timelineClipsRef.current.length + 1;
+    const newClip: TimelineClip = {
+      id: `ai-clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      assetId: `ai-gen-${nextIdx}`,
+      sourceType: 'ai-generated',
+      inPoint: 0,
+      outPoint: 4.5,
+      duration: 4.5,
+      transitionType: 'light-leak-flash',
+      speedRamp: 'fast-to-slow',
+      motionEffect: 'none',
+      chapterBeat: `Act ${Math.min(5, Math.ceil(nextIdx / 2))} · AI Cinema B-Roll`,
+      moodTag: 'Ethereal',
+      overlayKicker: '',
+      captionOverlay: '',
+      overlayStyle: 'none',
+      overlayPosition: 'lower-third',
+      playbackSpeed: 1.0,
+      audioIntensity: 0.85,
+      ambientMood: ambientVenueMood,
+      ambientIntensity: 0.65,
+      keepCameraNatAudio: true,
+      generationPrompt:
+        '4K anamorphic wedding B-roll: golden hour candlelit palace courtyard with floating rose petals and warm lens flare',
+      cameraMotion: 'Slow 85mm gimbal push-in',
+      negativePrompt: 'blurry face, extra limbs, flickering, watermark, text',
+      generationStatus: 'idle',
+      directorRationale:
+        'Hybrid AI Text-to-Video B-Roll beat inserted to bridge the emotional narrative arc.',
+    };
+
+    const startTime = timelineClipsRef.current.reduce((acc, c) => acc + c.duration, 0);
+    setTimelineClips((prev) => [...prev, newClip]);
+    setSelectedClipId(newClip.id);
+    setProgramTime(startTime);
+    setIsPlaying(false);
+    showToast('Added AI Text-to-Video placeholder shot to timeline — edit the prompt and click "Generate Video".');
+  }, [ambientVenueMood, showToast]);
+
   return (
     <div className="min-h-screen bg-[#070709] text-zinc-100 flex flex-col pb-20 md:pb-10">
       {/* Hidden native inputs for universal tablet external drive folder & multi-file access */}
@@ -1616,9 +2085,20 @@ export default function App() {
           onChangeLut={setLut}
           showCaptions={showCaptions}
           onToggleCaptions={() => setShowCaptions((v) => !v)}
+          soundtrackMood={soundtrackMood}
+          soundtrackVolume={soundtrackVolume}
+          isScoreMuted={isScoreMuted}
+          customAudioUrl={customAudioUrl}
+          customAudioName={customAudioName}
+          ambientVenueMood={ambientVenueMood}
+          ambientVolume={ambientVolume}
+          isAmbientMuted={isAmbientMuted}
+          customAmbientUrl={customAmbientUrl}
+          customAmbientName={customAmbientName}
+          onGenerateAiShot={handleGenerateAiShot}
         />
 
-        {/* 2. AI Wedding Cinematographer Prompt Studio */}
+        {/* 2. AI Wedding Cinematographer & Storyboard Director Studio */}
         <AIDirectorBar
           prompt={directorPrompt}
           onChangePrompt={setDirectorPrompt}
@@ -1626,6 +2106,14 @@ export default function App() {
           onChangePacing={setPacing}
           targetDuration={targetDuration}
           onChangeTargetDuration={setTargetDuration}
+          storyMoodFormat={storyMoodFormat}
+          onChangeStoryMoodFormat={setStoryMoodFormat}
+          soundtrackMood={soundtrackMood}
+          onChangeSoundtrackMood={setSoundtrackMood}
+          soundtrackVolume={soundtrackVolume}
+          onChangeSoundtrackVolume={setSoundtrackVolume}
+          customAudioName={customAudioName}
+          onUploadCustomAudio={handleUploadCustomAudio}
           onAssembleReel={handleAssembleReel}
           isAssembling={isAssembling}
           assembleError={assembleError}
@@ -1634,7 +2122,7 @@ export default function App() {
           assembledReel={assembledReel}
         />
 
-        {/* 3. Touch-First Multi-Track Timeline & Giant Tablet Scrubber */}
+        {/* 3. Touch-First Storyboard & Multi-Track Audio Timeline (A1 Score + A2 Venue) */}
         <TouchTimeline
           clips={timelineClips}
           assetMap={assetMap}
@@ -1646,13 +2134,40 @@ export default function App() {
             setSelectedClipId(clipId);
             setProgramTime(startSec);
             const clip = timelineClips.find((c) => c.id === clipId);
-            if (clip) setSelectedAssetId(clip.assetId);
+            if (clip && assetMap.has(clip.assetId)) {
+              setSelectedAssetId(clip.assetId);
+            }
           }}
           onSeekProgram={(sec) => setProgramTime(sec)}
           onMoveClip={handleMoveClip}
           onAdjustDuration={handleAdjustDuration}
           onCycleTransition={handleCycleTransition}
           onRemoveClip={handleRemoveClip}
+          onUpdateClipDirection={handleUpdateClipDirection}
+          onGenerateAiShot={handleGenerateAiShot}
+          onGenerateAllAiShots={handleGenerateAllAiShots}
+          onAddAiPlaceholderShot={handleAddAiPlaceholderShot}
+          isGeneratingAllAiShots={isGeneratingAllAiShots}
+          videoProviderMode={videoProviderMode}
+          onChangeVideoProviderMode={setVideoProviderMode}
+          videoProviders={videoProviders}
+          soundtrackMood={soundtrackMood}
+          onChangeSoundtrackMood={setSoundtrackMood}
+          soundtrackVolume={soundtrackVolume}
+          onChangeSoundtrackVolume={setSoundtrackVolume}
+          isScoreMuted={isScoreMuted}
+          onToggleScoreMute={() => setIsScoreMuted((m) => !m)}
+          customAudioName={customAudioName}
+          onUploadCustomAudio={handleUploadCustomAudio}
+          ambientVenueMood={ambientVenueMood}
+          onChangeAmbientVenueMood={setAmbientVenueMood}
+          ambientVolume={ambientVolume}
+          onChangeAmbientVolume={setAmbientVolume}
+          isAmbientMuted={isAmbientMuted}
+          onToggleAmbientMute={() => setIsAmbientMuted((m) => !m)}
+          customAmbientName={customAmbientName}
+          onUploadCustomAmbient={handleUploadCustomAmbient}
+          onAutoBalanceAudioMix={handleAutoBalanceAudioMix}
         />
 
         {/* 4. Instant 150GB+ External Drive Folder Explorer & Pipelined HD AI Queue */}
@@ -1689,15 +2204,24 @@ export default function App() {
           onSyncCloudNow={handleSyncCloudNow}
           onExportSidecarCache={handleExportSidecarCache}
           onImportSidecarCache={handleImportSidecarCache}
+          isCloudQuotaReached={isCloudQuotaReached}
         />
 
-        {/* 5. Export & Delivery Suite (WebM Video Render, FCPXML, EDL, Shot Sheet) */}
+        {/* 5. Export & Delivery Suite (WebM Video Render with Dual-Bus A1 + A2 Audio, FCPXML, EDL, Shot Sheet) */}
         <ExportDeliveryPanel
           assembledReel={assembledReel}
           clips={timelineClips}
           assetMap={assetMap}
           aspectRatio={aspectRatio}
           lut={lut}
+          soundtrackMood={soundtrackMood}
+          soundtrackVolume={isScoreMuted ? 0 : soundtrackVolume}
+          customAudioUrl={customAudioUrl}
+          customAudioName={customAudioName}
+          ambientVenueMood={ambientVenueMood}
+          ambientVolume={isAmbientMuted ? 0 : ambientVolume}
+          customAmbientUrl={customAmbientUrl}
+          customAmbientName={customAmbientName}
         />
       </main>
 

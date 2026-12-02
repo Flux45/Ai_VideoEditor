@@ -10,7 +10,9 @@ import {
 import {
   Timestamp,
   collection,
+  disableNetwork,
   doc,
+  enableNetwork,
   getDoc,
   getDocFromServer,
   getDocs,
@@ -19,6 +21,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  setLogLevel,
   updateDoc,
   where,
   writeBatch,
@@ -27,12 +30,122 @@ import firebaseConfig from '../firebase-applet-config.json';
 import { AIMetadata, CachedAssetRecord, WeddingMomentCategory } from './types/cinema';
 import { buildPortableKey, extractFileMetaFromFingerprint } from './utils/cacheDb';
 
+// Silence @firebase/firestore internal WebChannel backoff console.error spam when free-tier daily quota is reached
+try {
+  setLogLevel('silent');
+} catch {
+  // Ignore if unsupported in environment
+}
+
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+const QUOTA_STORAGE_KEY = `lumina_firestore_quota_exhausted_${firebaseConfig.projectId}`;
+// Project gen-lang-client-0457011201 hit its free daily write quota on 2026-12-02 UTC
+const KNOWN_EXHAUSTED_UTC_DATE = '2026-12-02';
+
+function getTodayUtcDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function checkInitialQuotaExhausted(): boolean {
+  const today = getTodayUtcDate();
+  if (
+    firebaseConfig.projectId === 'gen-lang-client-0457011201' &&
+    today === KNOWN_EXHAUSTED_UTC_DATE
+  ) {
+    return true;
+  }
+  try {
+    return window.localStorage.getItem(QUOTA_STORAGE_KEY) === today;
+  } catch {
+    return false;
+  }
+}
+
+// Circuit breaker for Firestore free-tier daily quota exhaustion so the SDK stops retrying in the background
+let cloudQuotaExhausted = checkInitialQuotaExhausted();
+const quotaListeners = new Set<(exhausted: boolean) => void>();
+// Tracks portableKeys already present in Firestore with AI metadata to avoid redundant reads/writes
+const knownCloudAnalyzedKeys = new Set<string>();
+
+if (cloudQuotaExhausted) {
+  void disableNetwork(db).catch(() => {});
+}
+
+export function isCloudQuotaExhausted(): boolean {
+  return cloudQuotaExhausted;
+}
+
+export function subscribeQuotaStatus(cb: (exhausted: boolean) => void): () => void {
+  quotaListeners.add(cb);
+  cb(cloudQuotaExhausted);
+  return () => {
+    quotaListeners.delete(cb);
+  };
+}
+
+function isQuotaError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  const code = (error as { code?: string })?.code || '';
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('write-watchdog-timeout')
+  );
+}
+
+function markQuotaExhausted(): void {
+  try {
+    window.localStorage.setItem(QUOTA_STORAGE_KEY, getTodayUtcDate());
+  } catch {
+    // Ignore storage restriction
+  }
+  // Always ensure network transport is disabled so any queued SDK writes stop looping with backoff errors
+  void disableNetwork(db).catch(() => {});
+  if (cloudQuotaExhausted) return;
+  cloudQuotaExhausted = true;
+  quotaListeners.forEach((cb) => cb(true));
+}
+
+export async function resetQuotaCircuitBreaker(): Promise<void> {
+  try {
+    window.localStorage.removeItem(QUOTA_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+  cloudQuotaExhausted = false;
+  quotaListeners.forEach((cb) => cb(false));
+  await enableNetwork(db).catch(() => {});
+}
+
+/**
+ * Wraps Firestore write calls (setDoc/updateDoc/batch.commit) with a 2.5s watchdog.
+ * When Firestore free-tier write quota is exhausted, the SDK queues the write into exponential
+ * backoff instead of rejecting the promise; timing out lets us immediately trip the circuit
+ * breaker and disable network retries.
+ */
+async function withFirestoreWriteWatchdog<T>(operation: Promise<T>, timeoutMs = 2500): Promise<T> {
+  let timerId: number | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timerId = window.setTimeout(() => {
+      reject(new Error('resource-exhausted: write-watchdog-timeout'));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([operation, timeoutPromise]);
+  } finally {
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+    }
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -65,6 +178,9 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isQuotaError(error)) {
+    markQuotaExhausted();
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -87,9 +203,14 @@ export function handleFirestoreError(
 }
 
 async function testConnection(): Promise<void> {
+  if (cloudQuotaExhausted) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
+    if (isQuotaError(error)) {
+      markQuotaExhausted();
+      return;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
     }
@@ -200,7 +321,13 @@ export async function upsertCloudCacheEntry(
   userId: string,
   input: UpsertCloudCacheInput
 ): Promise<boolean> {
+  if (cloudQuotaExhausted) return false;
   if (!auth.currentUser || auth.currentUser.uid !== userId || !auth.currentUser.emailVerified) {
+    return false;
+  }
+
+  // Only consume precious Firestore write quota for AI-analyzed clips
+  if (!input.aiMetadata) {
     return false;
   }
 
@@ -216,11 +343,15 @@ export async function upsertCloudCacheEntry(
   const portableKey = clampString(buildPortableKey(fileName, sizeBytes), 300);
   if (portableKey.length < 3) return false;
 
+  // Skip write if cloud already has this analyzed clip
+  if (knownCloudAnalyzedKeys.has(portableKey)) {
+    return false;
+  }
+
   const docId = portableKeyToDocId(portableKey);
   const docPath = `users/${userId}/mediaCache/${docId}`;
   const docRef = doc(db, 'users', userId, 'mediaCache', docId);
 
-  // Enforce 150KB Firestore string budget (keep thumbnail empty if oversized)
   const safeThumb =
     typeof input.thumbnailUrl === 'string' && input.thumbnailUrl.length <= 145000
       ? input.thumbnailUrl
@@ -234,6 +365,10 @@ export async function upsertCloudCacheEntry(
       existingData = snap.data() as FirestoreMediaCacheDoc;
     }
   } catch (error) {
+    if (isQuotaError(error)) {
+      markQuotaExhausted();
+      return false;
+    }
     handleFirestoreError(error, OperationType.GET, docPath);
   }
 
@@ -255,8 +390,13 @@ export async function upsertCloudCacheEntry(
     }
 
     try {
-      await setDoc(docRef, createPayload);
+      await withFirestoreWriteWatchdog(setDoc(docRef, createPayload));
+      knownCloudAnalyzedKeys.add(portableKey);
     } catch (error) {
+      if (isQuotaError(error)) {
+        markQuotaExhausted();
+        return false;
+      }
       handleFirestoreError(error, OperationType.CREATE, docPath);
     }
     return true;
@@ -278,8 +418,13 @@ export async function upsertCloudCacheEntry(
   }
 
   try {
-    await updateDoc(docRef, updatePayload);
+    await withFirestoreWriteWatchdog(updateDoc(docRef, updatePayload));
+    knownCloudAnalyzedKeys.add(portableKey);
   } catch (error) {
+    if (isQuotaError(error)) {
+      markQuotaExhausted();
+      return false;
+    }
     handleFirestoreError(error, OperationType.UPDATE, docPath);
   }
   return true;
@@ -289,48 +434,51 @@ export async function pushLocalRecordsToCloud(
   userId: string,
   records: CachedAssetRecord[]
 ): Promise<number> {
+  if (cloudQuotaExhausted) return 0;
   if (!auth.currentUser || auth.currentUser.uid !== userId || !auth.currentUser.emailVerified) {
     return 0;
   }
 
-  const meaningful = records.filter(
-    (r) => Boolean(r.aiMetadata) || Boolean(r.thumbnailUrl) || r.duration > 0
-  );
+  // Only sync clips that have completed AI analysis and aren't already in Firestore
+  const meaningful = records.filter((r) => {
+    if (!r.aiMetadata) return false;
+    const extracted = extractFileMetaFromFingerprint(r.fingerprint);
+    const fName = r.fileName || extracted?.fileName || '';
+    const sBytes = typeof r.sizeBytes === 'number' ? r.sizeBytes : extracted?.sizeBytes ?? -1;
+    if (!fName || sBytes < 0) return false;
+    const pKey = buildPortableKey(fName, sBytes);
+    return !knownCloudAnalyzedKeys.has(pKey);
+  });
+
   if (meaningful.length === 0) return 0;
 
   let synced = 0;
-  const CONCURRENCY = 4;
-  let cursor = 0;
-
-  const worker = async () => {
-    while (cursor < meaningful.length) {
-      const idx = cursor++;
-      const rec = meaningful[idx];
-      try {
-        const ok = await upsertCloudCacheEntry(userId, {
-          fingerprint: rec.fingerprint,
-          fileName: rec.fileName,
-          sizeBytes: rec.sizeBytes,
-          thumbnailUrl: rec.thumbnailUrl,
-          duration: rec.duration,
-          width: rec.width,
-          height: rec.height,
-          aiMetadata: rec.aiMetadata,
-        });
-        if (ok) synced++;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (msg.includes('"operationType"')) {
-          throw err;
-        }
-        console.warn('Skipped malformed cache entry during cloud sync:', rec.fingerprint, err);
+  for (const rec of meaningful) {
+    if (cloudQuotaExhausted) break;
+    try {
+      const ok = await upsertCloudCacheEntry(userId, {
+        fingerprint: rec.fingerprint,
+        fileName: rec.fileName,
+        sizeBytes: rec.sizeBytes,
+        thumbnailUrl: rec.thumbnailUrl,
+        duration: rec.duration,
+        width: rec.width,
+        height: rec.height,
+        aiMetadata: rec.aiMetadata,
+      });
+      if (ok) synced++;
+    } catch (err) {
+      if (isQuotaError(err)) {
+        markQuotaExhausted();
+        break;
+      }
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('"operationType"')) {
+        throw err;
       }
     }
-  };
+  }
 
-  await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, meaningful.length) }, () => worker())
-  );
   return synced;
 }
 
@@ -339,6 +487,10 @@ export function subscribeCloudCache(
   onRecords: (records: CachedAssetRecord[]) => void,
   onFatalError: (error: Error) => void
 ): () => void {
+  if (cloudQuotaExhausted) {
+    return () => {};
+  }
+
   const collectionPath = `users/${userId}/mediaCache`;
   const q = query(collection(db, 'users', userId, 'mediaCache'), where('ownerId', '==', userId));
 
@@ -349,6 +501,9 @@ export function subscribeCloudCache(
       snapshot.forEach((docSnap) => {
         const data = docSnap.data() as FirestoreMediaCacheDoc;
         if (!data || !data.portableKey || !data.fileName) return;
+        if (data.aiMetadata) {
+          knownCloudAnalyzedKeys.add(data.portableKey);
+        }
         const updatedMs =
           data.updatedAt && typeof data.updatedAt.toMillis === 'function'
             ? data.updatedAt.toMillis()
@@ -369,6 +524,10 @@ export function subscribeCloudCache(
       onRecords(records);
     },
     (error) => {
+      if (isQuotaError(error)) {
+        markQuotaExhausted();
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, collectionPath);
       } catch (err) {
@@ -379,6 +538,7 @@ export function subscribeCloudCache(
 }
 
 export async function clearCloudCacheForUser(userId: string): Promise<number> {
+  if (cloudQuotaExhausted) return 0;
   if (!auth.currentUser || auth.currentUser.uid !== userId || !auth.currentUser.emailVerified) {
     return 0;
   }
@@ -390,6 +550,10 @@ export async function clearCloudCacheForUser(userId: string): Promise<number> {
   try {
     docsToDelete = await getDocs(q);
   } catch (error) {
+    if (isQuotaError(error)) {
+      markQuotaExhausted();
+      return 0;
+    }
     handleFirestoreError(error, OperationType.LIST, collectionPath);
   }
 
@@ -403,11 +567,16 @@ export async function clearCloudCacheForUser(userId: string): Promise<number> {
     const batch = writeBatch(db);
     chunk.forEach((d) => batch.delete(d.ref));
     try {
-      await batch.commit();
+      await withFirestoreWriteWatchdog(batch.commit());
       deleted += chunk.length;
     } catch (error) {
+      if (isQuotaError(error)) {
+        markQuotaExhausted();
+        return deleted;
+      }
       handleFirestoreError(error, OperationType.DELETE, collectionPath);
     }
   }
+  knownCloudAnalyzedKeys.clear();
   return deleted;
 }

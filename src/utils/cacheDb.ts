@@ -13,6 +13,18 @@ function openCacheDb(): Promise<IDBDatabase | null> {
   if (dbPromise) return dbPromise;
 
   dbPromise = new Promise((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(watchdog);
+      if (!db) dbPromise = null;
+      resolve(db);
+    };
+
+    // Never let a locked or slow tablet IndexedDB transaction block drive mounting
+    const watchdog = window.setTimeout(() => finish(null), 1800);
+
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -21,10 +33,11 @@ function openCacheDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_NAME, { keyPath: 'fingerprint' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => finish(req.result);
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 
@@ -87,6 +100,15 @@ export async function getCachedBatch(
   if (!db) return result;
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (map: Map<string, CachedAssetRecord>) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(map);
+    };
+    const timer = window.setTimeout(() => finish(result), 1800);
+
     try {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
@@ -96,6 +118,7 @@ export async function getCachedBatch(
         const allRecords = (getAllReq.result || []) as CachedAssetRecord[];
         const exactMap = new Map<string, CachedAssetRecord>();
         const portableMap = new Map<string, CachedAssetRecord>();
+        const nameOnlyMap = new Map<string, CachedAssetRecord>();
 
         for (const rec of allRecords) {
           exactMap.set(rec.fingerprint, rec);
@@ -104,6 +127,17 @@ export async function getCachedBatch(
             const prev = portableMap.get(pKey);
             if (!prev || (!prev.aiMetadata && rec.aiMetadata) || rec.updatedAt > prev.updatedAt) {
               portableMap.set(pKey, rec);
+            }
+            const lowerName = pKey.split('::')[0];
+            if (lowerName) {
+              const prevByName = nameOnlyMap.get(lowerName);
+              if (
+                !prevByName ||
+                (!prevByName.aiMetadata && rec.aiMetadata) ||
+                rec.updatedAt > prevByName.updatedAt
+              ) {
+                nameOnlyMap.set(lowerName, rec);
+              }
             }
           }
         }
@@ -117,15 +151,20 @@ export async function getCachedBatch(
           const portableHit = portableMap.get(buildPortableKey(item.name, item.sizeBytes));
           if (portableHit) {
             result.set(item.fingerprint, portableHit);
+            continue;
+          }
+          const nameHit = nameOnlyMap.get(item.name.trim().toLowerCase());
+          if (nameHit) {
+            result.set(item.fingerprint, nameHit);
           }
         }
 
-        resolve(result);
+        finish(result);
       };
 
-      getAllReq.onerror = () => resolve(result);
+      getAllReq.onerror = () => finish(result);
     } catch {
-      resolve(result);
+      finish(result);
     }
   });
 }

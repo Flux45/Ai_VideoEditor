@@ -97,7 +97,25 @@ export interface AnalysisQueueState {
   avgSecondsPerClip: number | null;
 }
 
-export type TransitionType = 'cross-dissolve' | 'hard-cut' | 'dip-to-black';
+export type TransitionType =
+  | 'cross-dissolve'
+  | 'hard-cut'
+  | 'dip-to-black'
+  | 'light-leak-flash'
+  | 'whip-pan'
+  | 'white-haze-fade'
+  | 'blur-wipe';
+
+export type SpeedRamp =
+  | 'none'
+  | 'fast-to-slow'
+  | 'slow-to-fast'
+  | 'slow-mo-50'
+  | 'beat-ramp';
+
+export type ShotSourceType = 'media-pool' | 'ai-generated';
+export type ShotGenerationStatus = 'idle' | 'generating' | 'ready' | 'error';
+
 export type MotionEffect = 'ken-burns-zoom-in' | 'ken-burns-pan-right' | 'ken-burns-zoom-out' | 'none';
 export type LutPreset = 'natural' | 'kodak-2383' | 'airy-editorial' | 'moody-anamorphic';
 export type AspectRatio = '16:9' | '2.39:1' | '9:16';
@@ -109,17 +127,27 @@ export type SoundtrackMood =
   | 'warm-cello-ambient'
   | 'ethereal-harp-pads'
   | 'euphoric-celebration-pulse'
+  | 'custom-upload'
+  | 'none';
+
+export type AmbientVenueMood =
+  | 'garden-breeze-birds'
+  | 'cathedral-vows-room'
+  | 'warm-crowd-applause'
+  | 'champagne-sparkler-cheer'
+  | 'camera-nat-only'
+  | 'custom-ambient'
   | 'none';
 
 export type StoryMoodFormat =
   | 'cinematic-love-story'
   | 'editorial-monograph'
-  | 'intimate-vows-film'
+  | 'intimate-vows'
   | 'euphoric-celebration';
 
 export type OverlayStyle = 'editorial-serif' | 'center-title-card' | 'minimal-sub' | 'none';
-export type OverlayPosition = 'lower-third' | 'center' | 'top-left';
-export type BeatSpeed = 0.75 | 1 | 1.25;
+export type OverlayPosition = 'lower-third' | 'center' | 'top-left' | 'top-chapter';
+export type BeatSpeed = 0.75 | 1.0 | 1.25;
 
 export interface TimelineClip {
   id: string;
@@ -128,6 +156,13 @@ export interface TimelineClip {
   outPoint: number;
   duration: number;
   transitionType: TransitionType;
+  speedRamp?: SpeedRamp;
+  sourceType?: ShotSourceType;
+  generationPrompt?: string;
+  cameraMotion?: string;
+  negativePrompt?: string;
+  generationStatus?: ShotGenerationStatus;
+  generationError?: string;
   motionEffect: MotionEffect;
   captionOverlay: string;
   directorRationale: string;
@@ -137,7 +172,14 @@ export interface TimelineClip {
   overlayStyle?: OverlayStyle;
   overlayPosition?: OverlayPosition;
   playbackSpeed?: BeatSpeed;
-  audioIntensity?: number; // 0.35 to 1.0
+  /** Track A1: AI Musical Score Swell (0.25 to 1.0) */
+  audioIntensity?: number;
+  /** Track A2: Ambient Venue Soundscape preset for this beat */
+  ambientMood?: AmbientVenueMood;
+  /** Track A2: Ambient Venue & Nat Audio level for this beat (0.0 to 1.0) */
+  ambientIntensity?: number;
+  /** Track A2: Blend original camera microphone audio when playing video clips */
+  keepCameraNatAudio?: boolean;
 }
 
 export interface AssembledReel {
@@ -145,6 +187,7 @@ export interface AssembledReel {
   storyArcSummary: string;
   musicMoodSuggestion: string;
   soundtrackMood?: SoundtrackMood;
+  ambientVenueMood?: AmbientVenueMood;
   storyMoodFormat?: StoryMoodFormat;
   suggestedLut?: LutPreset;
   promptUsed: string;
@@ -162,4 +205,13 @@ export interface DriveConnectionInfo {
   photoCount: number;
   cachedHydratedCount: number;
   lastScannedAt: string;
+}
+
+export type VideoProviderMode = 'auto' | 'pexels' | 'huggingface' | 'free-synth';
+
+export interface VideoProviderAvailability {
+  pexelsConfigured: boolean;
+  huggingfaceConfigured: boolean;
+  externalConfigured: boolean;
+  hfModel: string;
 }
