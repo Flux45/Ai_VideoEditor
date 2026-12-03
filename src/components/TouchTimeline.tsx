@@ -288,7 +288,18 @@ export const TouchTimeline: React.FC<TouchTimelineProps> = ({
               className="bg-transparent text-amber-200 font-medium focus:outline-none cursor-pointer"
             >
               <option value="auto" className="bg-zinc-950 text-zinc-100">
-                Auto (Best Free{videoProviders.pexelsConfigured ? ' · Pexels 4K' : videoProviders.huggingfaceConfigured ? ' · HF AI' : ' · Free Synth'})
+                Auto (Best Free
+                {videoProviders.pixabayConfigured
+                  ? ' · Pixabay 4K'
+                  : videoProviders.pexelsConfigured
+                  ? ' · Pexels 4K'
+                  : videoProviders.huggingfaceConfigured
+                  ? ' · HF AI'
+                  : ' · Free Synth'}
+                )
+              </option>
+              <option value="pixabay" className="bg-zinc-950 text-zinc-100">
+                Real 4K B-Roll · Pixabay ({videoProviders.pixabayConfigured ? 'Ready' : 'Add PIXABAY_API_KEY'})
               </option>
               <option value="pexels" className="bg-zinc-950 text-zinc-100">
                 Real 4K B-Roll · Pexels ({videoProviders.pexelsConfigured ? 'Ready' : 'Add PEXELS_API_KEY'})
@@ -740,12 +751,16 @@ export const TouchTimeline: React.FC<TouchTimelineProps> = ({
                         </span>
                       ) : (
                         <span className="text-[11px] text-zinc-400 truncate">
-                          {videoProviderMode === 'pexels'
+                          {videoProviderMode === 'pixabay'
+                            ? 'Real 4K Pixabay B-Roll'
+                            : videoProviderMode === 'pexels'
                             ? 'Real 4K Pexels B-Roll'
                             : videoProviderMode === 'huggingface'
                             ? `HF Open-Source (${videoProviders.hfModel.split('/')[1] || 'T2V'})`
                             : videoProviderMode === 'free-synth'
                             ? 'Free AI Cinema Synth'
+                            : videoProviders.pixabayConfigured
+                            ? 'Auto · Real 4K Pixabay B-Roll'
                             : videoProviders.pexelsConfigured
                             ? 'Auto · Real 4K Pexels B-Roll'
                             : videoProviders.huggingfaceConfigured

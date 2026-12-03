@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { InferenceClient } from '@huggingface/inference';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -113,7 +114,7 @@ interface AssembleShotsBody {
   assets: AssetCatalogEntry[];
 }
 
-type VideoProviderMode = 'auto' | 'pexels' | 'huggingface' | 'free-synth' | 'external';
+type VideoProviderMode = 'auto' | 'pixabay' | 'pexels' | 'huggingface' | 'free-synth' | 'external';
 
 interface GenerateShotBody {
   prompt: string;
@@ -159,12 +160,13 @@ interface VideoAdapterOutput {
 }
 
 function getSafeHfModelId(): string {
-  const raw = (process.env.HF_VIDEO_MODEL || 'Lightricks/LTX-Video').trim();
-  return /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(raw) ? raw : 'Lightricks/LTX-Video';
+  const raw = (process.env.HF_VIDEO_MODEL || 'Wan-AI/Wan2.2-TI2V-5B').trim();
+  return /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(raw) ? raw : 'Wan-AI/Wan2.2-TI2V-5B';
 }
 
 function getVideoProviderAvailability() {
   return {
+    pixabayConfigured: Boolean(process.env.PIXABAY_API_KEY?.trim()),
     pexelsConfigured: Boolean(process.env.PEXELS_API_KEY?.trim()),
     huggingfaceConfigured: Boolean(process.env.HF_TOKEN?.trim()),
     externalConfigured: Boolean(process.env.EXTERNAL_T2V_API_URL?.trim()),
@@ -173,29 +175,17 @@ function getVideoProviderAvailability() {
 }
 
 /**
- * Tier 1 (Free Real 4K Wedding B-Roll): Uses free-tier Gemini 3.1 Flash-Lite to distill a shot prompt
- * into crisp Pexels video queries, fetches a real HD/4K MP4 clip via PEXELS_API_KEY, and returns it as base64.
+ * Shared free-tier Gemini 3.1 Flash-Lite query distiller that turns a rich cinema shot prompt
+ * into 3 concise 2-4 word search queries for Pixabay / Pexels real 4K/HD stock B-roll.
  */
-async function fetchPexelsCinemaShot(params: {
-  prompt: string;
-  aspectRatio: '16:9' | '9:16';
-  durationSec: number;
-}): Promise<VideoAdapterOutput> {
-  const apiKey = process.env.PEXELS_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error(
-      'PEXELS_API_KEY is not configured. Get a free key at pexels.com/api and add PEXELS_API_KEY in Settings > Secrets, or switch mode to Auto / Free AI Synth.'
-    );
-  }
-
-  // Distill long cinema prompts into 3 short Pexels search queries using fast free-tier Gemini
+async function distillCinemaSearchQueries(prompt: string): Promise<string[]> {
   let searchQueries: string[] = [];
   try {
     const ai = getGeminiClient();
     const qRes = await ai.models.generateContent({
       model: FAST_VISION_MODEL_ID,
       contents: `Convert this wedding cinematography shot prompt into 3 concise 2-4 word stock video search queries ordered from most specific to broader fallback.
-Prompt: "${params.prompt.trim()}"
+Prompt: "${prompt.trim()}"
 Examples: "palace fireworks night", "wedding sparklers", "luxury chandelier candlelight", "bride floral arch".`,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
@@ -221,7 +211,7 @@ Examples: "palace fireworks night", "wedding sparklers", "luxury chandelier cand
   }
 
   if (searchQueries.length === 0) {
-    const words = params.prompt
+    const words = prompt
       .toLowerCase()
       .replace(/[^a-z0-9\s]/g, ' ')
       .split(/\s+/)
@@ -234,6 +224,122 @@ Examples: "palace fireworks night", "wedding sparklers", "luxury chandelier cand
       );
     searchQueries = [words.slice(0, 3).join(' ') || 'luxury wedding', 'wedding celebration'];
   }
+  return searchQueries;
+}
+
+/**
+ * Tier 1A (Instant Free Real 4K/HD Wedding B-Roll via Pixabay):
+ * Uses PIXABAY_API_KEY (instant free key at pixabay.com/api/docs) and fetches an HD MP4 clip server-side.
+ */
+async function fetchPixabayCinemaShot(params: {
+  prompt: string;
+  aspectRatio: '16:9' | '9:16';
+  durationSec: number;
+}): Promise<VideoAdapterOutput> {
+  const apiKey = process.env.PIXABAY_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      'PIXABAY_API_KEY is not configured. Sign in free at pixabay.com, open pixabay.com/api/docs to copy your instant key, and add PIXABAY_API_KEY in Settings > Secrets.'
+    );
+  }
+
+  const searchQueries = await distillCinemaSearchQueries(params.prompt);
+
+  type PixabayVideoVariant = {
+    url?: string;
+    width?: number;
+    height?: number;
+    size?: number;
+  };
+  type PixabayHit = {
+    duration?: number;
+    user?: string;
+    videos?: {
+      large?: PixabayVideoVariant;
+      medium?: PixabayVideoVariant;
+      small?: PixabayVideoVariant;
+      tiny?: PixabayVideoVariant;
+    };
+  };
+
+  for (const query of searchQueries) {
+    const url = `https://pixabay.com/api/videos/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&per_page=8&safesearch=true`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        throw new Error('PIXABAY_API_KEY was rejected by Pixabay. Please verify your key from pixabay.com/api/docs.');
+      }
+      continue;
+    }
+
+    const payload = (await res.json()) as { hits?: PixabayHit[] };
+    const hits = Array.isArray(payload.hits) ? payload.hits : [];
+
+    for (const hit of hits) {
+      const variants = [hit.videos?.medium, hit.videos?.large, hit.videos?.small, hit.videos?.tiny].filter(
+        (v): v is PixabayVideoVariant => Boolean(v && v.url)
+      );
+      if (variants.length === 0) continue;
+
+      // Prefer 720p-1080p MP4 under 20 MB for fast download and smooth 6GB GPU playback
+      const chosen =
+        variants.find((v) => (v.size || 0) <= 20 * 1024 * 1024 && (v.width || 0) >= 960) ||
+        variants.find((v) => (v.size || 0) <= 24 * 1024 * 1024) ||
+        variants[0];
+
+      if (!chosen?.url) continue;
+
+      let parsedLink: URL;
+      try {
+        parsedLink = new URL(chosen.url);
+      } catch {
+        continue;
+      }
+      if (
+        parsedLink.protocol !== 'https:' ||
+        !(parsedLink.hostname.endsWith('pixabay.com') || parsedLink.hostname.endsWith('vimeo.com'))
+      ) {
+        continue;
+      }
+
+      const vidResp = await fetch(parsedLink.toString());
+      if (!vidResp.ok) continue;
+      const arrBuf = await vidResp.arrayBuffer();
+      if (arrBuf.byteLength === 0 || arrBuf.byteLength > 24 * 1024 * 1024) continue;
+
+      const base64 = Buffer.from(arrBuf).toString('base64');
+      const vidDur = Math.max(3, Math.min(12, Math.round(Number(hit.duration) || params.durationSec)));
+      return {
+        mode: 'video-buffer',
+        videoBase64: base64,
+        mimeType: 'video/mp4',
+        durationSec: Math.min(vidDur, Math.max(params.durationSec, 5)),
+        provider: 'Pixabay Real 4K/HD B-Roll (Free)',
+        credit: hit.user ? `Pixabay · ${hit.user}` : 'Pixabay Free Cinema Stock',
+        sourceQuery: query,
+      };
+    }
+  }
+
+  throw new Error(`No matching Pixabay stock footage found for "${searchQueries[0]}".`);
+}
+
+/**
+ * Tier 1B (Free Real 4K Wedding B-Roll via Pexels): Uses PEXELS_API_KEY if user already has one.
+ */
+async function fetchPexelsCinemaShot(params: {
+  prompt: string;
+  aspectRatio: '16:9' | '9:16';
+  durationSec: number;
+}): Promise<VideoAdapterOutput> {
+  const apiKey = process.env.PEXELS_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      'PEXELS_API_KEY is not configured. Use Pixabay (instant free key at pixabay.com/api/docs) or switch mode to Auto / Free AI Synth.'
+    );
+  }
+
+  const searchQueries = await distillCinemaSearchQueries(params.prompt);
 
   const orientation = params.aspectRatio === '9:16' ? 'portrait' : 'landscape';
 
@@ -320,8 +426,8 @@ Examples: "palace fireworks night", "wedding sparklers", "luxury chandelier cand
 }
 
 /**
- * Tier 2 (Free Open-Source Neural Text-to-Video): Calls Hugging Face Router Inference API
- * using user's free HF_TOKEN and open-source model (default: Lightricks/LTX-Video or Wan-AI/Wan2.1-T2V-14B).
+ * Tier 2 (Free Open-Source Neural Text-to-Video): Uses official @huggingface/inference InferenceClient
+ * with provider: 'auto' (routes automatically via Hugging Face Inference Providers using the user's fine-grained HF_TOKEN).
  */
 async function generateHuggingFaceVideoShot(params: {
   fullCinematicPrompt: string;
@@ -331,72 +437,61 @@ async function generateHuggingFaceVideoShot(params: {
   const hfToken = process.env.HF_TOKEN?.trim();
   if (!hfToken) {
     throw new Error(
-      'HF_TOKEN is not configured. Create a free token at huggingface.co/settings/tokens and add HF_TOKEN in Settings > Secrets, or switch mode to Auto / Free AI Synth.'
+      'HF_TOKEN is not configured. Create a fine-grained token at huggingface.co/settings/tokens and add HF_TOKEN in Settings > Secrets, or switch mode to Auto / Free AI Synth.'
     );
   }
 
-  const hfModel = getSafeHfModelId();
-  const endpoint = `https://router.huggingface.co/hf-inference/models/${hfModel}`;
+  const primaryModel = getSafeHfModelId();
+  const candidateModels = Array.from(
+    new Set([
+      primaryModel,
+      'Wan-AI/Wan2.2-TI2V-5B',
+      'Lightricks/LTX-Video-0.9.8-13B-distilled',
+      'Wan-AI/Wan2.1-T2V-14B',
+    ])
+  );
 
-  const hfRes = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${hfToken}`,
-      'Content-Type': 'application/json',
-      Accept: 'video/mp4, video/webm, application/json',
-    },
-    body: JSON.stringify({
-      inputs: params.fullCinematicPrompt,
-      parameters: {
-        negative_prompt: params.negativePrompt,
-      },
-    }),
-  });
+  const client = new InferenceClient(hfToken);
+  let lastError = 'Hugging Face Inference Providers unavailable.';
 
-  if (!hfRes.ok) {
-    const errText = await hfRes.text().catch(() => '');
-    throw new Error(
-      `Hugging Face (${hfModel}) returned ${hfRes.status}: ${errText.slice(0, 180) || 'Inference provider unavailable or free credit exhausted.'}`
-    );
-  }
+  for (const modelId of candidateModels) {
+    try {
+      const videoBlob = await client.textToVideo({
+        model: modelId,
+        inputs: params.fullCinematicPrompt,
+        provider: 'auto',
+        parameters: params.negativePrompt
+          ? {
+              negative_prompt: [params.negativePrompt],
+            }
+          : undefined,
+      });
 
-  const contentType = (hfRes.headers.get('content-type') || '').toLowerCase();
-  if (contentType.startsWith('video/') || contentType.includes('octet-stream')) {
-    const arrBuf = await hfRes.arrayBuffer();
-    if (arrBuf.byteLength === 0) {
-      throw new Error(`Hugging Face (${hfModel}) returned an empty video stream.`);
+      const arrBuf = await videoBlob.arrayBuffer();
+      if (arrBuf.byteLength === 0) {
+        lastError = `${modelId} returned an empty video stream.`;
+        continue;
+      }
+
+      const mimeType = videoBlob.type && videoBlob.type.startsWith('video/') ? videoBlob.type : 'video/mp4';
+      return {
+        mode: 'video-buffer',
+        videoBase64: Buffer.from(arrBuf).toString('base64'),
+        mimeType,
+        durationSec: params.durationSec,
+        provider: `Hugging Face Open-Source (${modelId})`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastError = `${modelId}: ${msg.slice(0, 180)}`;
+      // If token lacks Inference permission or monthly free credits are exhausted, stop trying other models immediately
+      if (/401|402|403|unauthorized|payment required|credit|permission/i.test(msg)) {
+        throw new Error(`Hugging Face (${modelId}): ${msg.slice(0, 220)}`);
+      }
     }
-    return {
-      mode: 'video-buffer',
-      videoBase64: Buffer.from(arrBuf).toString('base64'),
-      mimeType: contentType.includes('webm') ? 'video/webm' : 'video/mp4',
-      durationSec: params.durationSec,
-      provider: `Hugging Face Open-Source (${hfModel})`,
-    };
   }
 
-  // Some HF inference providers return JSON with video base64 or a temporary URL
-  const jsonPayload = (await hfRes.json()) as {
-    videoBase64?: string;
-    video?: string;
-    url?: string;
-    error?: string;
-  };
-  if (jsonPayload.error) {
-    throw new Error(`Hugging Face (${hfModel}): ${jsonPayload.error}`);
-  }
-  const rawBase64 = jsonPayload.videoBase64 || jsonPayload.video || '';
-  if (rawBase64) {
-    return {
-      mode: 'video-buffer',
-      videoBase64: rawBase64.includes(',') ? rawBase64.split(',')[1] : rawBase64,
-      mimeType: 'video/mp4',
-      durationSec: params.durationSec,
-      provider: `Hugging Face Open-Source (${hfModel})`,
-    };
-  }
-
-  throw new Error(`Hugging Face (${hfModel}) returned an unsupported response format (${contentType}).`);
+  throw new Error(`Hugging Face open-source T2V failed (${lastError})`);
 }
 
 /**
@@ -417,6 +512,8 @@ async function generateVideoAdapter(params: {
   const requestedMode: VideoProviderMode =
     params.providerMode && params.providerMode !== 'auto'
       ? params.providerMode
+      : envProvider === 'pixabay'
+      ? 'pixabay'
       : envProvider === 'pexels'
       ? 'pexels'
       : envProvider === 'huggingface'
@@ -495,7 +592,21 @@ async function generateVideoAdapter(params: {
     }
   }
 
-  // 1. Tier 1: Pexels Free Real 4K/HD Wedding B-Roll
+  // 1A. Tier 1A: Pixabay Instant Free Real 4K/HD Wedding B-Roll
+  if (requestedMode === 'pixabay' || (requestedMode === 'auto' && process.env.PIXABAY_API_KEY?.trim())) {
+    try {
+      return await fetchPixabayCinemaShot({
+        prompt: params.prompt,
+        aspectRatio: targetAspect,
+        durationSec: clampedDur,
+      });
+    } catch (pixabayErr) {
+      if (requestedMode === 'pixabay') throw pixabayErr;
+      fallbackNote = `Pixabay fallback (${pixabayErr instanceof Error ? pixabayErr.message : 'no match'})`;
+    }
+  }
+
+  // 1B. Tier 1B: Pexels Free Real 4K/HD Wedding B-Roll
   if (requestedMode === 'pexels' || (requestedMode === 'auto' && process.env.PEXELS_API_KEY?.trim())) {
     try {
       return await fetchPexelsCinemaShot({
@@ -1279,7 +1390,7 @@ Directing Rules:
         return;
       }
 
-      const allowedModes: VideoProviderMode[] = ['auto', 'pexels', 'huggingface', 'free-synth', 'external'];
+      const allowedModes: VideoProviderMode[] = ['auto', 'pixabay', 'pexels', 'huggingface', 'free-synth', 'external'];
       const providerMode: VideoProviderMode = allowedModes.includes(body.providerMode as VideoProviderMode)
         ? (body.providerMode as VideoProviderMode)
         : 'auto';

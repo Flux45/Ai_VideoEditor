@@ -207,9 +207,10 @@ export interface DriveConnectionInfo {
   lastScannedAt: string;
 }
 
-export type VideoProviderMode = 'auto' | 'pexels' | 'huggingface' | 'free-synth';
+export type VideoProviderMode = 'auto' | 'pixabay' | 'pexels' | 'huggingface' | 'free-synth';
 
 export interface VideoProviderAvailability {
+  pixabayConfigured: boolean;
   pexelsConfigured: boolean;
   huggingfaceConfigured: boolean;
   externalConfigured: boolean;

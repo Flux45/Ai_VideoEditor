@@ -161,6 +161,7 @@ export default function App() {
   const [isGeneratingAllAiShots, setIsGeneratingAllAiShots] = useState<boolean>(false);
   const [videoProviderMode, setVideoProviderMode] = useState<VideoProviderMode>('auto');
   const [videoProviders, setVideoProviders] = useState<VideoProviderAvailability>({
+    pixabayConfigured: false,
     pexelsConfigured: false,
     huggingfaceConfigured: false,
     externalConfigured: false,
